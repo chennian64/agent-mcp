@@ -996,7 +996,7 @@ void registerFileTools(
           }
           if (acc.addFile(fpPath, dec.text, compiled)) break;
         }
-        return acc.finish(pattern, targetPath);
+        return _SearchHits.format(acc.lines, pattern, targetPath);
       }
 
       // Desktop/sandbox: walking a repo and matching every file are CPU+disk
