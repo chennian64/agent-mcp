@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:collection';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 import 'dart:typed_data';
 
@@ -198,6 +199,187 @@ String? _findExecutableInPath(String cmd) {
     }
   }
   return null;
+}
+
+/// Runs ripgrep and kills it on timeout, so a runaway search cannot keep
+/// burning CPU after we have already given up.
+Future<({int exitCode, List<int> stdout, bool timedOut})?> _runRipgrep(
+  String bin,
+  List<String> args, {
+  Duration timeout = const Duration(seconds: 20),
+}) async {
+  final Process proc;
+  try {
+    proc = await Process.start(bin, args);
+  } catch (_) {
+    return null;
+  }
+  final outF = proc.stdout.fold<List<int>>(
+    <int>[],
+    (acc, chunk) => acc..addAll(chunk),
+  );
+  final errF = proc.stderr.drain<void>();
+  var timedOut = false;
+  final exitCode = await proc.exitCode.timeout(
+    timeout,
+    onTimeout: () {
+      timedOut = true;
+      proc.kill();
+      return -1;
+    },
+  );
+  final out = await outF;
+  await errF;
+  return (exitCode: exitCode, stdout: out, timedOut: timedOut);
+}
+
+/// Match collector shared by the in-isolate scan and the privileged-bridge scan.
+class _SearchHits {
+  _SearchHits(this.maxResults, this.contextLines);
+  final int maxResults;
+  final int contextLines;
+  final List<String> lines = <String>[];
+  int count = 0;
+
+  /// Returns true once [maxResults] matches have been collected.
+  bool addFile(String path, String text, RegExp re) {
+    final fileLines = splitLinesNoEol(text);
+    for (var idx = 1; idx <= fileLines.length; idx++) {
+      final line = fileLines[idx - 1];
+      if (!re.hasMatch(line)) continue;
+      count++;
+      if (contextLines == 0) {
+        lines.add('$path:$idx:$line');
+      } else {
+        final startC = max(1, idx - contextLines);
+        final endC = min(fileLines.length, idx + contextLines);
+        lines.add('--- $path:$idx ---');
+        for (var ci = startC; ci <= endC; ci++) {
+          lines.add('${ci == idx ? '>' : ' '} $ci: ${fileLines[ci - 1]}');
+        }
+      }
+      if (count >= maxResults) {
+        lines.add('... [Stopped after $maxResults matches]');
+        return true;
+      }
+    }
+    return false;
+  }
+
+  static String format(
+    List<String> hits,
+    String pattern,
+    String targetPath,
+  ) =>
+      hits.isEmpty
+          ? "No matches found for '$pattern' in $targetPath."
+          : hits.join('\n');
+}
+
+/// Sync `.gitignore` reader for use inside a background isolate.
+List<String> _loadGitignorePatternsSync(String rootDirPath) {
+  try {
+    final f = File(p.join(rootDirPath, '.gitignore'));
+    if (!f.existsSync()) return const <String>[];
+    final out = <String>[];
+    for (final line in splitLinesNoEol(f.readAsStringSync())) {
+      final s = line.trim();
+      if (s.isNotEmpty && !s.startsWith('#') && !s.startsWith('!')) {
+        out.add(s.replaceAll(RegExp(r'/+$'), ''));
+      }
+    }
+    return out;
+  } catch (_) {
+    return const <String>[];
+  }
+}
+
+/// Directory walk executed inside a background isolate. Bounded by both a file
+/// cap and a wall-clock deadline so a pathological tree cannot hang the call.
+({List<(String, int)> files, bool truncated}) _walkSearchFilesSync({
+  required String root,
+  required String globFilter,
+  required int deadlineMs,
+  int maxFiles = 20000,
+}) {
+  final giPatterns = _loadGitignorePatternsSync(root);
+  final files = <(String, int)>[];
+  final stack = <String>[root];
+  var truncated = false;
+  while (stack.isNotEmpty) {
+    if (DateTime.now().millisecondsSinceEpoch > deadlineMs ||
+        files.length >= maxFiles) {
+      truncated = true;
+      break;
+    }
+    final dir = stack.removeLast();
+    List<FileSystemEntity> entries;
+    try {
+      entries = Directory(dir).listSync(followLinks: false);
+    } catch (_) {
+      continue;
+    }
+    entries.sort((a, b) => a.path.toLowerCase().compareTo(b.path.toLowerCase()));
+    for (final e in entries) {
+      final name = p.basename(e.path);
+      final rel = p.relative(e.path, from: root).replaceAll(r'\', '/');
+      if (isIgnoredEntry(rel, name, giPatterns, showHidden: false)) continue;
+      if (e is Directory) {
+        stack.add(e.path);
+        continue;
+      }
+      if (globFilter.isNotEmpty && !wildcardMatch(name, globFilter)) continue;
+      int size;
+      try {
+        size = File(e.path).lengthSync();
+      } catch (_) {
+        continue;
+      }
+      if (size > 8 * 1024 * 1024) continue;
+      files.add((e.path, size));
+    }
+  }
+  return (files: files, truncated: truncated);
+}
+
+/// Reads and matches [paths] inside a background isolate. Access checks are
+/// applied by the caller (they need the full config).
+List<String> _scanFilesSync({
+  required List<String> paths,
+  required String pattern,
+  required bool useRegex,
+  required bool caseSensitive,
+  required int contextLines,
+  required int maxResults,
+  int? deadlineMs,
+}) {
+  final RegExp re;
+  try {
+    re = RegExp(
+      useRegex ? pattern : RegExp.escape(pattern),
+      caseSensitive: caseSensitive,
+    );
+  } on FormatException {
+    return const <String>[];
+  }
+  final acc = _SearchHits(maxResults, contextLines);
+  for (final path in paths) {
+    if (deadlineMs != null &&
+        DateTime.now().millisecondsSinceEpoch > deadlineMs) {
+      acc.lines.add(
+        '... [Search timed out; narrow path/glob for a complete result]',
+      );
+      break;
+    }
+    String text;
+    try {
+      text = decodeTextBytesSmart(File(path).readAsBytesSync(), path).text;
+    } catch (_) {
+      continue;
+    }
+    if (acc.addFile(path, text, re)) break;
+  }
+  return acc.lines;
 }
 
 void registerFileTools(
@@ -685,11 +867,15 @@ void registerFileTools(
         return 'Error: Path does not exist: $targetPath';
       }
 
-      // Fast path via ripgrep on desktop/sandbox when not using privileged bridge
-      final rgBin = _findExecutableInPath('rg');
+      // Fast path via ripgrep: native, out-of-process, honours .gitignore and
+      // skips binaries. Never run it behind the privileged bridge (the CLI
+      // there is a different UID).
+      final rgBin =
+          PrivilegedExecutor.instance.isActive ? null : _findExecutableInPath('rg');
+      // Context lines carry no secret-file attribution, so only use rg for them
+      // when reading secrets is actually allowed.
       if (rgBin != null &&
-          !PrivilegedExecutor.instance.isActive &&
-          getEffectivePolicy(config).allowSecrets) {
+          (contextLines == 0 || getEffectivePolicy(config).allowSecrets)) {
         final rgArgs = <String>[
           '--line-number',
           '--no-heading',
@@ -707,26 +893,35 @@ void registerFileTools(
           pattern,
           targetPath,
         ];
-        try {
-          final res = await Process.run(
-            rgBin,
-            rgArgs,
-            stdoutEncoding: null,
-            stderrEncoding: null,
-          ).timeout(const Duration(seconds: 20));
-          final out = decodeBytesSmart(res.stdout as List<int>).trim();
-          if (res.exitCode == 1 || out.isEmpty) {
+        final res = await _runRipgrep(rgBin, rgArgs);
+        if (res != null) {
+          if (res.timedOut) {
+            return "Error: ripgrep timed out after 20s searching $targetPath. "
+                "Narrow 'path' or pass 'glob' (e.g. '*.cpp').";
+          }
+          if (res.exitCode == 1 || res.stdout.isEmpty) {
             return "No matches found for '$pattern' in $targetPath.";
           }
           if (res.exitCode == 0) {
-            final lines = out.split(RegExp(r'\r?\n'));
+            var lines =
+                decodeBytesSmart(res.stdout).trim().split(RegExp(r'\r?\n'));
+            if (!getEffectivePolicy(config).allowSecrets) {
+              // rg bypasses the per-file secret filter, so re-apply it here.
+              lines = lines.where((l) {
+                final m = RegExp(r'^(.*?):\d+:').firstMatch(l);
+                return m == null || checkAccess(m.group(1)!, config) == null;
+              }).toList();
+            }
             final cap = maxResults * (1 + 2 * contextLines);
             if (lines.length > cap) {
               return '${lines.take(cap).join('\n')}\n... [Truncated output; refine query or glob]';
             }
+            if (lines.isEmpty) {
+              return "No matches found for '$pattern' in $targetPath.";
+            }
             return lines.join('\n');
           }
-        } catch (_) {}
+        }
       }
 
       final RegExp compiled;
@@ -739,10 +934,24 @@ void registerFileTools(
         return "Error: Invalid regex '$pattern': ${e.message}";
       }
 
-      final filesToScan = <(String, int)>[];
       if (st.isFile) {
-        filesToScan.add((targetPath, st.size));
-      } else {
+        if (st.size > 8 * 1024 * 1024) {
+          return 'Error: File is larger than 8MB; narrow the search or use read_file with offset/limit.';
+        }
+        final hits = _scanFilesSync(
+          paths: [targetPath],
+          pattern: pattern,
+          useRegex: useRegex,
+          caseSensitive: caseSensitive,
+          contextLines: contextLines,
+          maxResults: maxResults,
+        );
+        return _SearchHits.format(hits, pattern, targetPath);
+      }
+
+      if (PrivilegedExecutor.instance.isActive) {
+        // The Android privileged bridge only exists in this isolate: scan here.
+        final filesToScan = <(String, int)>[];
         final giPatterns = await loadGitignorePatternsPath(targetPath);
         Future<void> collect(String dirPath) async {
           List<PrivDirEntry> children;
@@ -776,46 +985,57 @@ void registerFileTools(
         }
 
         await collect(targetPath);
+        final acc = _SearchHits(maxResults, contextLines);
+        for (final (fpPath, fpSize) in filesToScan) {
+          if (fpSize > 8 * 1024 * 1024) continue;
+          DecodedTextFile dec;
+          try {
+            dec = await PrivFs.readText(fpPath);
+          } catch (_) {
+            continue;
+          }
+          if (acc.addFile(fpPath, dec.text, compiled)) break;
+        }
+        return acc.finish(pattern, targetPath);
       }
 
-      final hits = <String>[];
-      var matchCount = 0;
-      for (final (fpPath, fpSize) in filesToScan) {
-        if (fpSize > 8 * 1024 * 1024) continue;
-        DecodedTextFile dec;
-        try {
-          dec = await PrivFs.readText(fpPath);
-        } catch (_) {
-          continue;
-        }
-        final fileLines = splitLinesNoEol(dec.text);
-        for (var idx = 1; idx <= fileLines.length; idx++) {
-          final line = fileLines[idx - 1];
-          if (compiled.hasMatch(line)) {
-            matchCount++;
-            if (contextLines == 0) {
-              hits.add('$fpPath:$idx:$line');
-            } else {
-              final startC = max(1, idx - contextLines);
-              final endC = min(fileLines.length, idx + contextLines);
-              hits.add('--- $fpPath:$idx ---');
-              for (var ci = startC; ci <= endC; ci++) {
-                final marker = ci == idx ? '>' : ' ';
-                hits.add('$marker $ci: ${fileLines[ci - 1]}');
-              }
-            }
-            if (matchCount >= maxResults) {
-              hits.add('... [Stopped after $maxResults matches]');
-              return hits.join('\n');
-            }
-          }
-        }
+      // Desktop/sandbox: walking a repo and matching every file are CPU+disk
+      // bound. Run both in background isolates so a repo-wide search can never
+      // block the server event loop (UI rendering + other tool calls).
+      final walked = await Isolate.run(
+        () => _walkSearchFilesSync(
+          root: targetPath,
+          globFilter: globFilter ?? '',
+          deadlineMs: DateTime.now().millisecondsSinceEpoch + 30000,
+        ),
+      );
+      final files = <String>[];
+      for (final (fp, _) in walked.files) {
+        if (checkAccess(fp, config) == null) files.add(fp);
       }
-      return hits.isEmpty
-          ? "No matches found for '$pattern' in $targetPath."
-          : hits.join('\n');
+      if (files.isEmpty) {
+        return "No matches found for '$pattern' in $targetPath.";
+      }
+      final hits = await Isolate.run(
+        () => _scanFilesSync(
+          paths: files,
+          pattern: pattern,
+          useRegex: useRegex,
+          caseSensitive: caseSensitive,
+          contextLines: contextLines,
+          maxResults: maxResults,
+          deadlineMs: DateTime.now().millisecondsSinceEpoch + 30000,
+        ),
+      );
+      if (walked.truncated) {
+        hits.add(
+          '... [Directory walk truncated at ${walked.files.length} files; narrow path/glob]',
+        );
+      }
+      return _SearchHits.format(hits, pattern, targetPath);
     },
   );
+
 
   // Check if any profile allows writing before registering write tools
   final hasWritableProfile = config.profiles.any((prof) {

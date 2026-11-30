@@ -330,6 +330,18 @@ class _IoConsoleBackend extends ConsoleBackend {
     }
   }
 
+  /// Manager state (tunnels / exposures / sub-MCP) lives inside the service
+  /// isolate on desktop, so those calls cross the isolate boundary. Mobile and
+  /// in-process mode just use the local singleton.
+  Future<T> _engineRpc<T>(
+    String method,
+    Map<String, dynamic> args,
+    FutureOr<T> Function() local,
+  ) async {
+    if (!_ctrl.isIsolated) return await local();
+    return (await _ctrl.rpc(method, args)) as T;
+  }
+
   String _lastCrashSignature = '';
   int _lastCrashAtMs = 0;
   bool _writingCrashLog = false;
@@ -516,7 +528,13 @@ class _IoConsoleBackend extends ConsoleBackend {
     }
 
     StoragePaths.instance.ensureLayout();
-    _ctrl = McpServiceController();
+    // Desktop: run the engine in a background isolate so no tool call can ever
+    // block Flutter rendering. Android keeps it in-process because the
+    // privileged (Shizuku/root) bridge state is per-isolate.
+    _ctrl = McpServiceController(
+      StoragePaths.instance.defaultConfigFile,
+      useIsolate: !Platform.isAndroid,
+    );
 
     if (Platform.isAndroid && !_ctrl.configFile.existsSync()) {
       saveConfigFile(_ctrl.configFile, {
@@ -950,8 +968,17 @@ class _IoConsoleBackend extends ConsoleBackend {
       'running': _ctrl.isRunning,
       'version': agentMcpVersion,
       'dashboard_mode': false,
-      'tunnels': TunnelManager.instance.getStatuses(profsForStatus),
-      'exposures': await ExposureManager.instance.getDashboardSummary(_ctrl.loadCurrentServerConfig()),
+      'tunnels': await _engineRpc<Map<String, dynamic>>(
+        'tunnels.statuses',
+        {'profiles': profsForStatus},
+        () => TunnelManager.instance.getStatuses(profsForStatus),
+      ),
+      'exposures': await _engineRpc<Map<String, dynamic>>(
+        'exposures.summary',
+        const {},
+        () => ExposureManager.instance
+            .getDashboardSummary(_ctrl.loadCurrentServerConfig()),
+      ),
       'config': sanitized,
     };
   }
@@ -1097,7 +1124,11 @@ class _IoConsoleBackend extends ConsoleBackend {
     final prof = profs.where((e) => e['id'] == profileId).firstOrNull;
     if (prof == null) return {'ok': false, 'error': '未找到该入口配置'};
     final port = int.tryParse('${saved['port'] ?? 8000}') ?? 8000;
-    return TunnelManager.instance.startTunnel(prof, port);
+    return _engineRpc<Map<String, dynamic>>(
+      'tunnels.start',
+      {'profile': prof, 'port': port},
+      () => TunnelManager.instance.startTunnel(prof, port),
+    );
   }
 
   @override
@@ -1105,7 +1136,11 @@ class _IoConsoleBackend extends ConsoleBackend {
     if (isRemoteNodeActive) {
       return _guardRemote((c) => c.stopTunnel(profileId));
     }
-    return TunnelManager.instance.stopTunnel(profileId);
+    return _engineRpc<Map<String, dynamic>>(
+      'tunnels.stop',
+      {'profileId': profileId},
+      () => TunnelManager.instance.stopTunnel(profileId),
+    );
   }
 
   @override
@@ -1118,9 +1153,13 @@ class _IoConsoleBackend extends ConsoleBackend {
         (c) => c.installCloudflared(force: force, resume: resume),
       );
     }
-    return TunnelManager.instance.startCloudflaredDownload(
-      forceUpdate: force,
-      resume: resume,
+    return _engineRpc<Map<String, dynamic>>(
+      'tunnels.cloudflared.install',
+      {'force': force, 'resume': resume},
+      () => TunnelManager.instance.startCloudflaredDownload(
+        forceUpdate: force,
+        resume: resume,
+      ),
     );
   }
 
@@ -1129,7 +1168,11 @@ class _IoConsoleBackend extends ConsoleBackend {
     if (isRemoteNodeActive) {
       return _guardRemote((c) => c.pauseCloudflared());
     }
-    return TunnelManager.instance.pauseDownload();
+    return _engineRpc<Map<String, dynamic>>(
+      'tunnels.cloudflared.pause',
+      const {},
+      () => TunnelManager.instance.pauseDownload(),
+    );
   }
 
   @override
@@ -1137,7 +1180,11 @@ class _IoConsoleBackend extends ConsoleBackend {
     if (isRemoteNodeActive) {
       return _guardRemote((c) => c.cancelCloudflared());
     }
-    return TunnelManager.instance.cancelDownload();
+    return _engineRpc<Map<String, dynamic>>(
+      'tunnels.cloudflared.cancel',
+      const {},
+      () => TunnelManager.instance.cancelDownload(),
+    );
   }
 
   @override
@@ -1145,7 +1192,11 @@ class _IoConsoleBackend extends ConsoleBackend {
     if (isRemoteNodeActive) {
       return _guardRemote((c) => c.uninstallCloudflared());
     }
-    return TunnelManager.instance.uninstallCloudflared();
+    return _engineRpc<Map<String, dynamic>>(
+      'tunnels.cloudflared.uninstall',
+      const {},
+      () => TunnelManager.instance.uninstallCloudflared(),
+    );
   }
 
   @override
@@ -1158,14 +1209,16 @@ class _IoConsoleBackend extends ConsoleBackend {
     final f = File(path);
     if (!f.existsSync()) return null;
     final bytes = await f.readAsBytes();
+    final fileName = p.basename(path);
     if (isRemoteNodeActive) {
       return _guardRemote(
-        (c) => c.importCloudflaredBytes(p.basename(path!), bytes),
+        (c) => c.importCloudflaredBytes(fileName, bytes),
       );
     }
-    return TunnelManager.instance.importCloudflaredBytes(
-      p.basename(path),
-      bytes,
+    return _engineRpc<Map<String, dynamic>>(
+      'tunnels.cloudflared.import',
+      {'name': fileName, 'bytes': bytes},
+      () => TunnelManager.instance.importCloudflaredBytes(fileName, bytes),
     );
   }
 
@@ -1392,7 +1445,11 @@ class _IoConsoleBackend extends ConsoleBackend {
     if (isRemoteNodeActive) {
       return _guardRemote((c) => c.listSubMcps());
     }
-    return SubMcpManager.instance.listWithStatus();
+    return _engineRpc<List<Map<String, dynamic>>>(
+      'submcp.list',
+      const {},
+      () => SubMcpManager.instance.listWithStatus(),
+    );
   }
 
   @override
@@ -1404,7 +1461,11 @@ class _IoConsoleBackend extends ConsoleBackend {
       return _guardRemote((c) => c.upsertSubMcp(entry, oldName: oldName));
     }
     try {
-      final res = SubMcpManager.instance.upsertEntry(entry, oldName: oldName);
+      final res = await _engineRpc<Map<String, dynamic>>(
+        'submcp.upsert',
+        {'entry': entry, 'oldName': oldName},
+        () => SubMcpManager.instance.upsertEntry(entry, oldName: oldName),
+      );
       return {'ok': true, 'entry': res};
     } catch (e) {
       return {'ok': false, 'error': '$e'};
@@ -1417,7 +1478,11 @@ class _IoConsoleBackend extends ConsoleBackend {
       return _guardRemote((c) => c.importSubMcpsJson(raw));
     }
     try {
-      final list = SubMcpManager.instance.importJson(raw);
+      final list = await _engineRpc<List<Map<String, dynamic>>>(
+        'submcp.import',
+        {'raw': raw},
+        () => SubMcpManager.instance.importJson(raw),
+      );
       return {'ok': true, 'count': list.length, 'entries': list};
     } catch (e) {
       return {'ok': false, 'error': '$e'};
@@ -1431,7 +1496,11 @@ class _IoConsoleBackend extends ConsoleBackend {
     if (isRemoteNodeActive) {
       return _guardRemote((c) => c.probeSubMcpDraft(draft));
     }
-    return SubMcpManager.instance.probeDraft(draft);
+    return _engineRpc<Map<String, dynamic>>(
+      'submcp.probe',
+      {'draft': draft},
+      () => SubMcpManager.instance.probeDraft(draft),
+    );
   }
 
   @override
@@ -1440,7 +1509,11 @@ class _IoConsoleBackend extends ConsoleBackend {
       return _guardRemote((c) => c.toggleSubMcp(name, enabled));
     }
     try {
-      final e = SubMcpManager.instance.toggleEntry(name, enabled);
+      final e = await _engineRpc<Map<String, dynamic>>(
+        'submcp.toggle',
+        {'name': name, 'enabled': enabled},
+        () => SubMcpManager.instance.toggleEntry(name, enabled),
+      );
       return {'ok': true, 'entry': e};
     } catch (e) {
       return {'ok': false, 'error': '$e'};
@@ -1452,7 +1525,12 @@ class _IoConsoleBackend extends ConsoleBackend {
     if (isRemoteNodeActive) {
       return _guardRemote((c) => c.deleteSubMcp(name));
     }
-    return {'ok': SubMcpManager.instance.deleteEntry(name)};
+    final ok = await _engineRpc<bool>(
+      'submcp.delete',
+      {'name': name},
+      () => SubMcpManager.instance.deleteEntry(name),
+    );
+    return {'ok': ok};
   }
 
   @override
@@ -1460,7 +1538,11 @@ class _IoConsoleBackend extends ConsoleBackend {
     if (isRemoteNodeActive) {
       return _guardRemote((c) => c.testSubMcp(name));
     }
-    return SubMcpManager.instance.discoverTools(name, refresh: true);
+    return _engineRpc<Map<String, dynamic>>(
+      'submcp.discover',
+      {'name': name, 'refresh': true},
+      () => SubMcpManager.instance.discoverTools(name, refresh: true),
+    );
   }
 
   @override
@@ -1477,10 +1559,14 @@ class _IoConsoleBackend extends ConsoleBackend {
       );
     } else {
       try {
-        res = await SubMcpManager.instance.startOAuthFlow(
-          name,
-          draftOverride: draft,
-          stepUpScope: scope,
+        res = await _engineRpc<Map<String, dynamic>>(
+          'submcp.oauth.start',
+          {'name': name, 'draft': draft, 'scope': scope},
+          () => SubMcpManager.instance.startOAuthFlow(
+            name,
+            draftOverride: draft,
+            stepUpScope: scope,
+          ),
         );
       } catch (e) {
         res = {'ok': false, 'error': '$e'};
@@ -1498,7 +1584,11 @@ class _IoConsoleBackend extends ConsoleBackend {
     if (isRemoteNodeActive) {
       return _guardRemote((c) => c.revokeSubMcpOAuth(name));
     }
-    final ok = SubMcpManager.instance.revokeOAuth(name);
+    final ok = await _engineRpc<bool>(
+      'submcp.oauth.revoke',
+      {'name': name},
+      () => SubMcpManager.instance.revokeOAuth(name),
+    );
     _refreshSignal.value++;
     return {'ok': ok};
   }
@@ -1528,22 +1618,37 @@ class _IoConsoleBackend extends ConsoleBackend {
     try {
       String output;
       if (kind == 'resource') {
-        output = await SubMcpManager.instance.readResource(
-          name,
-          uri.isNotEmpty ? uri : toolName,
+        final uriOrName = uri.isNotEmpty ? uri : toolName;
+        output = await _engineRpc<String>(
+          'submcp.resource',
+          {'name': name, 'uri': uriOrName},
+          () => SubMcpManager.instance.readResource(name, uriOrName),
         );
       } else if (kind == 'prompt') {
-        output = await SubMcpManager.instance.getPrompt(
-          name,
-          toolName,
-          arguments: arguments,
+        output = await _engineRpc<String>(
+          'submcp.prompt',
+          {'name': name, 'prompt': toolName, 'arguments': arguments},
+          () => SubMcpManager.instance.getPrompt(
+            name,
+            toolName,
+            arguments: arguments,
+          ),
         );
       } else {
-        output = await SubMcpManager.instance.callTool(
-          name,
-          toolName,
-          arguments: arguments,
-          timeoutSec: timeoutSec,
+        output = await _engineRpc<String>(
+          'submcp.call',
+          {
+            'name': name,
+            'tool': toolName,
+            'arguments': arguments,
+            'timeoutSec': timeoutSec,
+          },
+          () => SubMcpManager.instance.callTool(
+            name,
+            toolName,
+            arguments: arguments,
+            timeoutSec: timeoutSec,
+          ),
         );
       }
       sw.stop();
@@ -1777,9 +1882,14 @@ class _IoConsoleBackend extends ConsoleBackend {
     if (isRemoteNodeActive) {
       return _guardRemote((c) => c.getTailscaleStatus());
     }
-    final st =
-        await ExposureManager.instance.probeTailscaleStatus(forceRefresh: true);
-    return {'ok': true, 'tailscale': st.toJson()};
+    final ts = await _engineRpc<Map<String, dynamic>>(
+      'exposures.probeTailscale',
+      {'force': true},
+      () async => (await ExposureManager.instance
+              .probeTailscaleStatus(forceRefresh: true))
+          .toJson(),
+    );
+    return {'ok': true, 'tailscale': ts};
   }
 
   @override
@@ -1879,21 +1989,38 @@ class _IoConsoleBackend extends ConsoleBackend {
       if (!_ctrl.isRunning) {
         await _ctrl.start();
       }
-      final created = await ExposureManager.instance.openExposure(
-        config: _ctrl.loadCurrentServerConfig(),
-        rawTarget: target,
-        mode: mode,
-        portOverride: port,
-        scope: scope,
-        label: label,
-        ttlMinutes: ttlMinutes,
-        pinCode: pinCode,
-        maxDownloads: maxDownloads,
-        maxUploads: maxUploads,
-        spa: spa,
-        allowUpload: allowUpload,
-        overwriteUpload: overwriteUpload,
-        validateWithPolicy: false,
+      final created = await _engineRpc<Map<String, dynamic>>(
+        'exposures.open',
+        {
+          'target': target,
+          'mode': mode,
+          'port': port,
+          'scope': scope,
+          'label': label,
+          'ttlMinutes': ttlMinutes,
+          'pinCode': pinCode,
+          'maxDownloads': maxDownloads,
+          'maxUploads': maxUploads,
+          'spa': spa,
+          'allowUpload': allowUpload,
+          'overwriteUpload': overwriteUpload,
+        },
+        () => ExposureManager.instance.openExposure(
+          config: _ctrl.loadCurrentServerConfig(),
+          rawTarget: target,
+          mode: mode,
+          portOverride: port,
+          scope: scope,
+          label: label,
+          ttlMinutes: ttlMinutes,
+          pinCode: pinCode,
+          maxDownloads: maxDownloads,
+          maxUploads: maxUploads,
+          spa: spa,
+          allowUpload: allowUpload,
+          overwriteUpload: overwriteUpload,
+          validateWithPolicy: false,
+        ),
       );
       _refreshSignal.value++;
       return {'ok': true, 'exposure': created};
@@ -1907,7 +2034,11 @@ class _IoConsoleBackend extends ConsoleBackend {
     if (isRemoteNodeActive) {
       return _guardRemote((c) => c.closeExposure(id));
     }
-    final closed = await ExposureManager.instance.closeExposure(id);
+    final closed = await _engineRpc<bool>(
+      'exposures.close',
+      {'id': id},
+      () => ExposureManager.instance.closeExposure(id),
+    );
     _refreshSignal.value++;
     return {'ok': closed, 'id': id};
   }
@@ -1917,7 +2048,11 @@ class _IoConsoleBackend extends ConsoleBackend {
     if (isRemoteNodeActive) {
       return _guardRemote((c) => c.closeAllExposures());
     }
-    final count = await ExposureManager.instance.closeAllExposures();
+    final count = await _engineRpc<int>(
+      'exposures.closeAll',
+      const {},
+      () => ExposureManager.instance.closeAllExposures(),
+    );
     _refreshSignal.value++;
     return {'ok': true, 'closed_count': count};
   }

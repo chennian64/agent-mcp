@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
@@ -564,10 +565,15 @@ class McpServerEngine {
   }
 
   /// Runs the MCP server over `stdin` / `stdout` (stdio transport).
+  ///
+  /// Requests are dispatched concurrently: one slow tool call no longer stalls
+  /// every request queued behind it on the same pipe.
   Future<void> serveStdio() async {
     McpLogger.instance.info(
       "Agent MCP '${config.serverName}' v$agentMcpVersion ready on stdio (${_tools.length} tools).",
     );
+    final pending = <Future<void>>[];
+    final cancelled = <String>{};
     await for (final rawLine
         in stdin.transform(utf8.decoder).transform(const LineSplitter())) {
       final line = rawLine.trim();
@@ -587,27 +593,43 @@ class McpServerEngine {
       }
 
       if (decoded is List) {
-        final responses = <Map<String, dynamic>>[];
-        for (final item in decoded) {
-          if (item is Map) {
-            final r = await handleJsonRpcMessage(
-              Map<String, dynamic>.from(item),
-            );
-            if (r != null) responses.add(r);
+        pending.add(() async {
+          final responses = <Map<String, dynamic>>[];
+          for (final item in decoded) {
+            if (item is Map) {
+              final r = await handleJsonRpcMessage(
+                Map<String, dynamic>.from(item),
+              );
+              if (r != null) responses.add(r);
+            }
           }
-        }
-        if (responses.isNotEmpty) {
-          stdout.writeln(jsonEncode(responses));
-        }
+          if (responses.isNotEmpty) {
+            stdout.writeln(jsonEncode(responses));
+          }
+        }());
       } else if (decoded is Map) {
-        final r = await handleJsonRpcMessage(
-          Map<String, dynamic>.from(decoded),
-        );
-        if (r != null) {
-          stdout.writeln(jsonEncode(r));
+        final msg = Map<String, dynamic>.from(decoded);
+        if (msg['method'] == 'notifications/cancelled') {
+          final rid = (msg['params'] as Map?)?['requestId'];
+          if (rid != null) cancelled.add(rid.toString());
+          continue;
         }
+        final idKey = (msg['id'] ?? '').toString();
+        pending.add(() async {
+          final r = await handleJsonRpcMessage(msg);
+          if (r == null) return;
+          if (cancelled.remove(idKey)) return;
+          stdout.writeln(jsonEncode(r));
+        }());
+      }
+
+      // Bounded in-flight dispatch: apply backpressure instead of buffering an
+      // unbounded number of futures if a client floods the pipe.
+      if (pending.length >= 32) {
+        await pending.removeAt(0);
       }
     }
+    await Future.wait(pending);
   }
 
   /// Builds the unified Shelf HTTP handler mounting:
@@ -1761,20 +1783,19 @@ Response _withCors(Response r) {
   );
 }
 
-/// In-process lifecycle controller used by both Flutter Desktop and CLI.
-class McpServiceController {
+/// In-process owner of the MCP engine, its HTTP listeners and the auto-tunnels.
+///
+/// Runs either directly (mobile/CLI) or inside the background service isolate
+/// (desktop console), so tool execution never blocks Flutter rendering.
+class McpServiceHost {
+  McpServiceHost(this.configFile, {this.localLaunchTicket = ''});
+
   final File configFile;
-  final String localLaunchTicket = randomTokenUrlSafe(24);
+  final String localLaunchTicket;
   McpServerEngine? _engine;
   final List<HttpServer> _httpServers = [];
-  final StreamController<bool> _runningStateCtrl =
-      StreamController<bool>.broadcast();
-
-  McpServiceController([File? configFile])
-      : configFile = configFile ?? StoragePaths.instance.defaultConfigFile;
 
   bool get isRunning => _httpServers.isNotEmpty;
-  Stream<bool> get runningStream => _runningStateCtrl.stream;
   McpServerEngine? get engine => _engine;
 
   ServerConfig loadCurrentServerConfig() {
@@ -1782,8 +1803,8 @@ class McpServiceController {
     return ServerConfig.fromSavedMap(saved, configFile: configFile);
   }
 
-  Future<void> start() async {
-    if (_httpServers.isNotEmpty) return;
+  Future<List<HttpServer>> start() async {
+    if (_httpServers.isNotEmpty) return List<HttpServer>.from(_httpServers);
     final cfg = loadCurrentServerConfig();
     if (cfg.transport == 'stdio') {
       cfg.transport = 'dual';
@@ -1806,7 +1827,6 @@ class McpServiceController {
     _httpServers
       ..clear()
       ..addAll(srvs);
-    _runningStateCtrl.add(true);
     final urlsDesc = srvs
         .map((s) => 'http://${s.address.host}:${s.port}')
         .join(', ');
@@ -1817,6 +1837,7 @@ class McpServiceController {
       'summary': 'MCP 服务已启动: $urlsDesc (${eng.tools.length} 个工具)',
     });
     await TunnelManager.instance.startAutoTunnels(cfg.profiles, cfg.port);
+    return srvs;
   }
 
   Future<void> stop() async {
@@ -1833,7 +1854,6 @@ class McpServiceController {
       for (final srv in srvs) {
         await srv.close(force: true);
       }
-      _runningStateCtrl.add(false);
       StructuredEventBus.instance.emit({
         'kind': 'info',
         'badge': '系统',
@@ -1848,11 +1868,458 @@ class McpServiceController {
     await Future<void>.delayed(const Duration(milliseconds: 120));
     await start();
   }
+}
+
+/// Facade used by the console UI and CLI.
+///
+/// With [useIsolate] the engine lives in a background isolate: the caller only
+/// receives structured events and sends control/RPC messages, so a slow tool
+/// can neither freeze rendering nor block other tool calls. Without it the
+/// engine runs in the current isolate (mobile, where the privileged bridge keeps
+/// its state per-isolate).
+class McpServiceController {
+  McpServiceController(this.configFile, {this.useIsolate = false});
+
+  final File configFile;
+  final bool useIsolate;
+  final String localLaunchTicket = randomTokenUrlSafe(24);
+
+  final StreamController<bool> _runningStateCtrl =
+      StreamController<bool>.broadcast();
+  final Map<String, Completer<Object?>> _pending = {};
+  int _seq = 0;
+  bool _running = false;
+  bool _disposing = false;
+
+  McpServiceHost? _host;
+
+  Isolate? _isolate;
+  ReceivePort? _fromWorker;
+  ReceivePort? _workerErrors;
+  StreamSubscription<dynamic>? _workerSub;
+  SendPort? _toWorker;
+  Completer<void>? _attach;
+
+  bool get isRunning => _running;
+  bool get isIsolated => useIsolate;
+  Stream<bool> get runningStream => _runningStateCtrl.stream;
+  McpServerEngine? get engine => _host?.engine;
+
+  ServerConfig loadCurrentServerConfig() {
+    final saved = loadSavedConfig(configFile);
+    return ServerConfig.fromSavedMap(saved, configFile: configFile);
+  }
+
+  Future<void> start() async {
+    if (!useIsolate) {
+      final host = _host ??=
+          McpServiceHost(configFile, localLaunchTicket: localLaunchTicket);
+      await host.start();
+      _setRunning(host.isRunning);
+      return;
+    }
+    await _call('service.start', const {}, timeout: const Duration(seconds: 90));
+  }
+
+  Future<void> stop() async {
+    if (!useIsolate) {
+      final host = _host;
+      if (host == null) return;
+      await host.stop();
+      _setRunning(false);
+      return;
+    }
+    if (_isolate == null) return;
+    await _call('service.stop', const {}, timeout: const Duration(seconds: 30));
+  }
+
+  Future<void> restart() async {
+    if (!useIsolate) {
+      final host = _host;
+      if (host == null) {
+        await start();
+        return;
+      }
+      await host.restart();
+      _setRunning(host.isRunning);
+      return;
+    }
+    await _call(
+      'service.restart',
+      const {},
+      timeout: const Duration(seconds: 120),
+    );
+  }
 
   Future<void> dispose() async {
-    await stop();
-    if (!_runningStateCtrl.isClosed) {
-      await _runningStateCtrl.close();
+    _disposing = true;
+    if (useIsolate) {
+      try {
+        await stop();
+      } catch (_) {}
+      await _workerSub?.cancel();
+      _fromWorker?.close();
+      _workerErrors?.close();
+      _isolate?.kill(priority: Isolate.immediate);
+      _isolate = null;
+      _fromWorker = null;
+      _workerErrors = null;
+      _workerSub = null;
+      _toWorker = null;
+    } else {
+      await _host?.stop();
+      _host = null;
+    }
+    if (!_runningStateCtrl.isClosed) await _runningStateCtrl.close();
+  }
+
+  /// Calls a service-side method when the engine runs in a background isolate
+  /// (tunnels, exposures, sub-MCP management). Unsupported in in-process mode.
+  Future<Object?> rpc(
+    String method, [
+    Map<String, dynamic> args = const <String, dynamic>{},
+  ]) {
+    if (!useIsolate) {
+      throw StateError('rpc() requires useIsolate: true');
+    }
+    return _call(method, args, timeout: const Duration(minutes: 15));
+  }
+
+  Future<Object?> _call(
+    String method,
+    Map<String, dynamic> args, {
+    Duration timeout = const Duration(minutes: 5),
+  }) async {
+    await _ensureWorker();
+    final port = _toWorker;
+    if (port == null) {
+      throw StateError('MCP service isolate is not available');
+    }
+    final id = (++_seq).toString();
+    final completer = Completer<Object?>();
+    _pending[id] = completer;
+    port.send({'id': id, 'method': method, 'args': args});
+    try {
+      return await completer.future.timeout(timeout);
+    } catch (_) {
+      _pending.remove(id);
+      rethrow;
     }
   }
+
+  Future<void> _ensureWorker() async {
+    if (_isolate != null) return;
+    final inFlight = _attach;
+    if (inFlight != null) return inFlight.future;
+
+    final attached = Completer<void>();
+    _attach = attached;
+    final fromWorker = ReceivePort();
+    final errors = ReceivePort();
+    _fromWorker = fromWorker;
+    _workerErrors = errors;
+    _workerSub = fromWorker.listen(_onWorkerMessage);
+    errors.listen((e) {
+      if (_disposing) return;
+      if (e is List && e.length == 2) {
+        _markWorkerDead('${e[0]}');
+      } else {
+        _markWorkerDead('isolate exited');
+      }
+    });
+    try {
+      _isolate = await Isolate.spawn<Map<String, dynamic>>(
+        _serviceIsolateMain,
+        {
+          'parent': fromWorker.sendPort,
+          'configFile': configFile.path,
+          'rootDir': StoragePaths.instance.rootDir.path,
+          'ticket': localLaunchTicket,
+        },
+        onError: errors.sendPort,
+        onExit: errors.sendPort,
+        debugName: 'mcp-service',
+      );
+      await attached.future.timeout(const Duration(seconds: 15));
+    } catch (_) {
+      await _workerSub?.cancel();
+      _workerSub = null;
+      fromWorker.close();
+      errors.close();
+      _fromWorker = null;
+      _workerErrors = null;
+      _isolate?.kill(priority: Isolate.immediate);
+      _isolate = null;
+      _toWorker = null;
+      rethrow;
+    } finally {
+      _attach = null;
+    }
+  }
+
+  void _onWorkerMessage(dynamic msg) {
+    if (msg is! Map) return;
+    switch (msg['t']) {
+      case 'port':
+        final p = msg['d'];
+        if (p is SendPort) {
+          _toWorker = p;
+          final c = _attach;
+          if (c != null && !c.isCompleted) c.complete();
+        }
+        return;
+      case 'event':
+        final d = msg['d'];
+        if (d is Map) {
+          StructuredEventBus.instance.emit(Map<String, dynamic>.from(d));
+        }
+        return;
+      case 'state':
+        _setRunning(msg['d'] == true);
+        return;
+      case 'reply':
+        final id = msg['id']?.toString();
+        if (id == null) return;
+        final completer = _pending.remove(id);
+        if (completer == null || completer.isCompleted) return;
+        final err = msg['error'];
+        if (err != null) {
+          completer.completeError(StateError(err.toString()));
+        } else {
+          completer.complete(msg['d']);
+        }
+        return;
+    }
+  }
+
+  void _setRunning(bool value) {
+    if (_running == value) return;
+    _running = value;
+    if (!_runningStateCtrl.isClosed) _runningStateCtrl.add(value);
+  }
+
+  void _markWorkerDead(String reason) {
+    if (_disposing) return;
+    _isolate = null;
+    _toWorker = null;
+    _setRunning(false);
+    final attach = _attach;
+    if (attach != null && !attach.isCompleted) {
+      attach.completeError(StateError('MCP service isolate failed: $reason'));
+    }
+    final waiting = List<Completer<Object?>>.from(_pending.values);
+    _pending.clear();
+    for (final c in waiting) {
+      if (!c.isCompleted) {
+        c.completeError(StateError('MCP service isolate exited: $reason'));
+      }
+    }
+    unawaited(_workerSub?.cancel());
+    _workerSub = null;
+    _fromWorker?.close();
+    _workerErrors?.close();
+    _fromWorker = null;
+    _workerErrors = null;
+    StructuredEventBus.instance.emit({
+      'kind': 'err',
+      'badge': '系统',
+      'level': 'ERROR',
+      'summary': 'MCP 后台线程已退出: $reason',
+    });
+  }
 }
+
+/// Entry point of the background service isolate.
+Future<void> _serviceIsolateMain(Map<String, dynamic> init) async {
+  final parent = init['parent'] as SendPort;
+  final rootDir = (init['rootDir'] ?? '').toString();
+  if (rootDir.isNotEmpty) {
+    StoragePaths.overrideRoot(Directory(rootDir));
+  }
+  StoragePaths.instance.ensureLayout();
+
+  final control = ReceivePort();
+  parent.send({'t': 'port', 'd': control.sendPort});
+
+  // Forward every structured event to the UI isolate.
+  final events = StructuredEventBus.instance.stream.listen(
+    (e) => parent.send({'t': 'event', 'd': e}),
+  );
+
+  final host = McpServiceHost(
+    File(init['configFile'] as String),
+    localLaunchTicket: (init['ticket'] ?? '').toString(),
+  );
+
+  void emitState() => parent.send({'t': 'state', 'd': host.isRunning});
+
+  List<Map<String, dynamic>> mapsOf(dynamic raw) => (raw is List ? raw : const [])
+      .whereType<Map>()
+      .map((e) => Map<String, dynamic>.from(e))
+      .toList();
+
+  Future<Object?> handle(String method, Map<String, dynamic> args) async {
+    switch (method) {
+      case 'service.start':
+        await host.start();
+        emitState();
+        return true;
+      case 'service.stop':
+        await host.stop();
+        emitState();
+        return true;
+      case 'service.restart':
+        await host.restart();
+        emitState();
+        return true;
+      case 'service.status':
+        return host.isRunning;
+
+      // --- tunnels -------------------------------------------------------
+      case 'tunnels.statuses':
+        return TunnelManager.instance.getStatuses(mapsOf(args['profiles']));
+      case 'tunnels.start':
+        return TunnelManager.instance.startTunnel(
+          Map<String, dynamic>.from(args['profile'] as Map),
+          (args['port'] as num).toInt(),
+        );
+      case 'tunnels.stop':
+        return TunnelManager.instance.stopTunnel((args['profileId'] ?? '').toString());
+      case 'tunnels.cloudflared.install':
+        return TunnelManager.instance.startCloudflaredDownload(
+          forceUpdate: args['force'] == true,
+          resume: args['resume'] == true,
+        );
+      case 'tunnels.cloudflared.pause':
+        return TunnelManager.instance.pauseDownload();
+      case 'tunnels.cloudflared.cancel':
+        return TunnelManager.instance.cancelDownload();
+      case 'tunnels.cloudflared.uninstall':
+        return TunnelManager.instance.uninstallCloudflared();
+      case 'tunnels.cloudflared.import':
+        final raw = (args['bytes'] as List?) ?? const [];
+        return TunnelManager.instance.importCloudflaredBytes(
+          (args['name'] ?? '').toString(),
+          raw is Uint8List ? raw : Uint8List.fromList(raw.cast<int>()),
+        );
+
+      // --- exposures -----------------------------------------------------
+      case 'exposures.summary':
+        return ExposureManager.instance
+            .getDashboardSummary(host.loadCurrentServerConfig());
+      case 'exposures.closeAll':
+        return ExposureManager.instance.closeAllExposures();
+      case 'exposures.close':
+        return ExposureManager.instance
+            .closeExposure((args['id'] ?? '').toString());
+      case 'exposures.probeTailscale':
+        final ts = await ExposureManager.instance
+            .probeTailscaleStatus(forceRefresh: args['force'] == true);
+        return ts.toJson();
+      case 'exposures.open':
+        return ExposureManager.instance.openExposure(
+          config: host.loadCurrentServerConfig(),
+          rawTarget: (args['target'] ?? '').toString(),
+          mode: (args['mode'] ?? 'auto').toString(),
+          portOverride:
+              args['port'] is num ? (args['port'] as num).toInt() : null,
+          scope: (args['scope'] ?? 'auto').toString(),
+          label: args['label']?.toString(),
+          ttlMinutes: args['ttlMinutes'] is num
+              ? (args['ttlMinutes'] as num).toInt()
+              : null,
+          spa: args['spa'] == true,
+          allowUpload: args['allowUpload'] == true,
+          overwriteUpload: args['overwriteUpload'] == true,
+          pinCode: args['pinCode']?.toString(),
+          maxDownloads: args['maxDownloads'] is num
+              ? (args['maxDownloads'] as num).toInt()
+              : null,
+          maxUploads: args['maxUploads'] is num
+              ? (args['maxUploads'] as num).toInt()
+              : null,
+          validateWithPolicy: false,
+        );
+
+      // --- sub-MCP -------------------------------------------------------
+      case 'submcp.list':
+        return SubMcpManager.instance.listWithStatus();
+      case 'submcp.upsert':
+        return SubMcpManager.instance.upsertEntry(
+          Map<String, dynamic>.from(args['entry'] as Map),
+          oldName: args['oldName']?.toString(),
+        );
+      case 'submcp.import':
+        return SubMcpManager.instance.importJson((args['raw'] ?? '').toString());
+      case 'submcp.probe':
+        return SubMcpManager.instance.probeDraft(
+          Map<String, dynamic>.from(args['draft'] as Map),
+        );
+      case 'submcp.toggle':
+        return SubMcpManager.instance.toggleEntry(
+          (args['name'] ?? '').toString(),
+          args['enabled'] == true,
+        );
+      case 'submcp.delete':
+        return SubMcpManager.instance.deleteEntry((args['name'] ?? '').toString());
+      case 'submcp.discover':
+        return SubMcpManager.instance.discoverTools(
+          (args['name'] ?? '').toString(),
+          refresh: args['refresh'] == true,
+        );
+      case 'submcp.oauth.start':
+        return SubMcpManager.instance.startOAuthFlow(
+          (args['name'] ?? '').toString(),
+          draftOverride: args['draft'] is Map
+              ? Map<String, dynamic>.from(args['draft'] as Map)
+              : null,
+          stepUpScope: args['scope']?.toString(),
+        );
+      case 'submcp.oauth.revoke':
+        return SubMcpManager.instance.revokeOAuth((args['name'] ?? '').toString());
+      case 'submcp.call':
+        return SubMcpManager.instance.callTool(
+          (args['name'] ?? '').toString(),
+          (args['tool'] ?? '').toString(),
+          arguments: args['arguments'] is Map
+              ? Map<String, dynamic>.from(args['arguments'] as Map)
+              : null,
+          timeoutSec:
+              args['timeoutSec'] is num ? (args['timeoutSec'] as num).toInt() : null,
+        );
+      case 'submcp.resource':
+        return SubMcpManager.instance.readResource(
+          (args['name'] ?? '').toString(),
+          (args['uri'] ?? '').toString(),
+        );
+      case 'submcp.prompt':
+        return SubMcpManager.instance.getPrompt(
+          (args['name'] ?? '').toString(),
+          (args['prompt'] ?? '').toString(),
+          arguments: args['arguments'] is Map
+              ? Map<String, dynamic>.from(args['arguments'] as Map)
+              : null,
+        );
+    }
+    throw StateError('Unknown service method: $method');
+  }
+
+  control.listen((msg) async {
+    if (msg is! Map) return;
+    final id = msg['id'];
+    final method = (msg['method'] ?? '').toString();
+    final args = msg['args'] is Map
+        ? Map<String, dynamic>.from(msg['args'] as Map)
+        : <String, dynamic>{};
+    try {
+      final res = await handle(method, args);
+      parent.send({'t': 'reply', 'id': id, 'd': res});
+    } catch (e) {
+      parent.send({'t': 'reply', 'id': id, 'error': '$e'});
+    }
+  });
+
+  // Keep the subscription alive for the lifetime of the isolate.
+  unawaited(events.asFuture<void>());
+}
+
