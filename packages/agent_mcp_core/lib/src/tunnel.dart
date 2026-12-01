@@ -9,7 +9,7 @@ import 'package:path/path.dart' as p;
 
 import 'config.dart';
 import 'playit_tunnel.dart';
-import 'process_tools.dart';
+import 'privileged_exec.dart';
 
 final RegExp _quickUrlRe =
     RegExp(r'https://[a-z0-9-]+\.trycloudflare\.com', caseSensitive: false);
@@ -111,7 +111,8 @@ List<String> buildCloudflaredTunnelArgs({
 Map<String, dynamic> getCloudflaredDownloadInfo() {
   final binDir = StoragePaths.instance.binDir;
   final arch = Platform.version.toLowerCase();
-  final isArm = arch.contains('arm64') || arch.contains('aarch64');
+  final isArm64 = arch.contains('arm64') || arch.contains('aarch64');
+  final isArm32 = !isArm64 && arch.contains('arm');
 
   String asset;
   File target;
@@ -119,12 +120,14 @@ Map<String, dynamic> getCloudflaredDownloadInfo() {
     asset = 'cloudflared-windows-amd64.exe';
     target = File(p.join(binDir.path, 'cloudflared.exe'));
   } else if (Platform.isMacOS) {
-    asset = isArm
+    asset = isArm64
         ? 'cloudflared-darwin-arm64.tgz'
         : 'cloudflared-darwin-amd64.tgz';
     target = File(p.join(binDir.path, 'cloudflared'));
   } else {
-    asset = isArm ? 'cloudflared-linux-arm64' : 'cloudflared-linux-amd64';
+    asset = isArm64
+        ? 'cloudflared-linux-arm64'
+        : (isArm32 ? 'cloudflared-linux-arm' : 'cloudflared-linux-amd64');
     target = File(p.join(binDir.path, 'cloudflared'));
   }
 
@@ -138,6 +141,13 @@ Map<String, dynamic> getCloudflaredDownloadInfo() {
 }
 
 File? findCloudflared() {
+  if (Platform.isAndroid) {
+    final nativeDir = PrivilegedExecutor.instance.appNativeLibDir.trim();
+    if (nativeDir.isNotEmpty) {
+      final bundled = File(p.join(nativeDir, 'libcloudflared.so'));
+      if (bundled.existsSync()) return bundled;
+    }
+  }
   final exe = Platform.isWindows ? 'cloudflared.exe' : 'cloudflared';
   final localBin = File(p.join(StoragePaths.instance.binDir.path, exe));
   if (localBin.existsSync()) return localBin;
@@ -189,12 +199,12 @@ Future<String> warmCloudflaredVersionAsync([File? binary]) async {
   if (_probingCfVer) return _cachedCfVer;
   _probingCfVer = true;
   try {
-    final res = await Process.run(
-      bin.path,
+    final out = await runBinaryVersionProbe(
+      bin,
       const ['--version'],
-      runInShell: false,
-    ).timeout(const Duration(seconds: 4));
-    final out = '${res.stdout}\n${res.stderr}'.trim();
+      timeout: const Duration(seconds: 4),
+    );
+    if (out == null) return _cachedCfVer;
     final m =
         RegExp(r'version\s+([0-9]+\.[0-9]+\.[0-9]+)', caseSensitive: false)
             .firstMatch(out);
@@ -224,7 +234,7 @@ class _TunnelProc {
   final String profileId;
   final String mode;
   final String protocol; // 'auto' | 'http2' | 'quic'
-  final Process proc;
+  final ManagedBinaryProcess proc;
   String liveUrl = '';
   bool connected = false;
   bool edgeRegistered = false;
@@ -551,6 +561,14 @@ class TunnelManager {
     }
     try {
       localBin.deleteSync();
+      if (Platform.isAndroid && PrivilegedExecutor.instance.isActive) {
+        try {
+          await PrivilegedExecutor.instance.fsOp(
+            action: 'delete',
+            src: '$kAndroidExecBinDir/$exe',
+          );
+        } catch (_) {}
+      }
       _cachedCfPath = '';
       _cachedCfVer = '';
       return {'ok': true, 'message': '已移除本地 cloudflared'};
@@ -721,8 +739,7 @@ class TunnelManager {
     }
 
     try {
-      final proc = await Process.start(binary.path, args);
-      Win32ProcessJobGuard.instance.attachPid(proc.pid);
+      final proc = await ManagedBinaryProcess.start(binary, args);
       final tp = _TunnelProc(
         profileId: pid,
         mode: mode,
@@ -794,14 +811,7 @@ class TunnelManager {
         if (changed) _persistState();
       }
 
-      proc.stdout
-          .transform(const Utf8Decoder(allowMalformed: true))
-          .transform(const LineSplitter())
-          .listen(handleLine, onError: (_) {});
-      proc.stderr
-          .transform(const Utf8Decoder(allowMalformed: true))
-          .transform(const LineSplitter())
-          .listen(handleLine, onError: (_) {});
+      proc.listenLines(handleLine);
 
       unawaited(
         proc.exitCode.then((rc) {
@@ -823,6 +833,8 @@ class TunnelManager {
         'mode': mode,
         'protocol': activeProto == 'http2' ? 'http2' : 'quic',
       };
+    } on StateError catch (e) {
+      return {'ok': false, 'error': e.message};
     } catch (e) {
       return {'ok': false, 'error': '启动 cloudflared 失败: $e'};
     }
@@ -833,18 +845,7 @@ class TunnelManager {
     if (tp != null) {
       tp.stopped = true;
       if (!tp.exited) {
-        if (Platform.isWindows) {
-          try {
-            await Process.run(
-              'taskkill',
-              ['/F', '/T', '/PID', '${tp.proc.pid}'],
-            );
-          } catch (_) {
-            tp.proc.kill();
-          }
-        } else {
-          tp.proc.kill();
-        }
+        await tp.proc.kill();
       }
     }
   }

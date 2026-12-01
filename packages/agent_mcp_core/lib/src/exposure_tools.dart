@@ -15,7 +15,6 @@ import 'file_tools.dart';
 import 'logging_utils.dart';
 import 'playit_tunnel.dart';
 import 'privileged_exec.dart';
-import 'process_tools.dart';
 import 'qr_svg.dart';
 import 'tool_types.dart';
 import 'tunnel.dart';
@@ -903,7 +902,7 @@ class ExposureItem {
   String tailscaleHttpsUrl = '';
   List<String>? tailscaleCleanupArgs;
 
-  Process? cloudflaredProc;
+  ManagedBinaryProcess? cloudflaredProc;
   String cloudflaredUrl = '';
   String cloudflaredError = '';
 
@@ -1292,7 +1291,8 @@ class ExposureManager {
     return ('', null);
   }
 
-  Future<(Process? proc, String url, String error)> _startQuickCloudflared({
+  Future<(ManagedBinaryProcess? proc, String url, String error)>
+      _startQuickCloudflared({
     required String targetLocalUrl,
   }) async {
     final cf = findCloudflared();
@@ -1301,15 +1301,14 @@ class ExposureManager {
     }
     try {
       final preferHttp2 = await shouldPreferCloudflaredHttp2();
-      final proc = await Process.start(
-        cf.path,
+      final proc = await ManagedBinaryProcess.start(
+        cf,
         buildCloudflaredTunnelArgs(
           mode: 'quick',
           preferHttp2: preferHttp2,
           quickUpstreamUrl: targetLocalUrl,
         ),
       );
-      Win32ProcessJobGuard.instance.attachPid(proc.pid);
 
       final completer = Completer<String>();
       void scanLine(String line) {
@@ -1319,14 +1318,7 @@ class ExposureManager {
         }
       }
 
-      proc.stdout
-          .transform(utf8.decoder)
-          .transform(const LineSplitter())
-          .listen(scanLine, onError: (_) {});
-      proc.stderr
-          .transform(utf8.decoder)
-          .transform(const LineSplitter())
-          .listen(scanLine, onError: (_) {});
+      proc.listenLines(scanLine);
       unawaited(proc.exitCode.then((_) {
         if (!completer.isCompleted) completer.complete('');
       }));
@@ -1337,11 +1329,13 @@ class ExposureManager {
       );
       if (url.isEmpty) {
         try {
-          proc.kill();
+          await proc.kill();
         } catch (_) {}
         return (null, '', '申请临时公网隧道超时');
       }
       return (proc, url, '');
+    } on StateError catch (e) {
+      return (null, '', e.message);
     } catch (e) {
       return (null, '', '启动临时公网隧道失败: $e');
     }
@@ -1870,7 +1864,7 @@ class ExposureManager {
 
     if (item.cloudflaredProc != null) {
       try {
-        item.cloudflaredProc!.kill();
+        await item.cloudflaredProc!.kill();
       } catch (_) {}
       item.cloudflaredProc = null;
     }

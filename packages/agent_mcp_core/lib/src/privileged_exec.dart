@@ -6,6 +6,7 @@ import 'dart:typed_data';
 import 'package:path/path.dart' as p;
 
 import 'encoding_utils.dart';
+import 'process_tools.dart';
 
 class PrivStat {
   final bool exists;
@@ -61,6 +62,10 @@ class PrivilegedExecutor {
   /// App-private internal directory (e.g. `/data/user/0/com.iamr0s.agent_mcp_app`),
   /// owned by app UID and blocked by SELinux from `shell` (`UID 2000`).
   String appInternalDir = '';
+
+  /// Android `applicationInfo.nativeLibraryDir` (e.g. `/data/app/.../lib/arm64`),
+  /// the only directory where `untrusted_app` may directly `execve` without Shizuku/Root.
+  String appNativeLibDir = '';
 
   Future<Map<String, dynamic>> Function()? onEnsureReady;
   Future<Map<String, dynamic>> Function({
@@ -618,5 +623,386 @@ class PrivFs {
         entity.copySync(target);
       }
     }
+  }
+}
+
+const String kAndroidExecBinDir = '/data/local/tmp/agent_mcp_bin';
+const String kAndroidExecRunDir = '/data/local/tmp/agent_mcp_run';
+
+String posixShellQuote(String arg) => "'${arg.replaceAll("'", "'\"'\"'")}'";
+
+/// Returns true if [binaryPath] is inside a system/native-lib directory that
+/// Android allows `untrusted_app` to `execve` directly without Shizuku/Root.
+bool isAndroidDirectExecutablePath(String binaryPath) {
+  if (!Platform.isAndroid) return true;
+  final norm = p.normalize(binaryPath).replaceAll('\\', '/');
+  final nativeDir = PrivilegedExecutor.instance.appNativeLibDir.trim();
+  if (nativeDir.isNotEmpty) {
+    final normNative = p.normalize(nativeDir).replaceAll('\\', '/');
+    if (norm == normNative || norm.startsWith('$normNative/')) {
+      return true;
+    }
+  }
+  return norm.startsWith('/system/') ||
+      norm.startsWith('/vendor/') ||
+      norm.startsWith('/apex/') ||
+      norm.startsWith('/product/') ||
+      norm.startsWith('/system_ext/');
+}
+
+/// Stages a downloaded native binary (e.g. `playitd` / `cloudflared`) on Android
+/// into `/data/local/tmp/agent_mcp_bin/<name>` with `chmod 755` via Shizuku/Root.
+Future<String> stageAndroidExecutable(
+  File sourceBinary, {
+  String? targetName,
+}) async {
+  if (!Platform.isAndroid || isAndroidDirectExecutablePath(sourceBinary.path)) {
+    return sourceBinary.path;
+  }
+  final priv = PrivilegedExecutor.instance;
+  if (!await priv.ensureActiveIfRequested()) {
+    final name = p.basename(sourceBinary.path);
+    throw StateError(
+      'Android 禁止在存储目录直接执行原生二进制（SELinux W^X 限制）。'
+      '请先在「权限与执行模式」中启用 Shizuku（免 Root 无线调试）或 Root 权限后再启动 $name。',
+    );
+  }
+
+  final exeName = (targetName ?? p.basename(sourceBinary.path)).trim();
+  final dstPath = '$kAndroidExecBinDir/$exeName';
+  final tmpPath = '$dstPath.tmp';
+  final srcStat = sourceBinary.statSync();
+
+  // Fast path: skip re-copy if already staged with identical byte size & fresh mtime.
+  try {
+    final dstStat = await priv.fsStat(dstPath);
+    if (dstStat.isFile &&
+        dstStat.size == srcStat.size &&
+        !dstStat.modified.isBefore(
+          srcStat.modified.subtract(const Duration(seconds: 2)),
+        )) {
+      final chmodRes = await priv.procStart(
+        command:
+            'mkdir -p ${posixShellQuote(kAndroidExecRunDir)} && chmod 755 ${posixShellQuote(dstPath)}',
+        cwd: '/data/local/tmp',
+        shell: 'sh',
+      );
+      if (chmodRes['ok'] == true && chmodRes['process_id'] != null) {
+        await priv.procWait(
+          processId: chmodRes['process_id'].toString(),
+          timeoutMs: 6000,
+        );
+      }
+      return dstPath;
+    }
+  } catch (_) {}
+
+  // Try direct privileged `cp -f` first (fastest, zero loopback memory overhead).
+  final cpCmd = 'mkdir -p ${posixShellQuote(kAndroidExecBinDir)} '
+      '${posixShellQuote(kAndroidExecRunDir)} && '
+      'cp -f ${posixShellQuote(sourceBinary.path)} ${posixShellQuote(tmpPath)} && '
+      'chmod 755 ${posixShellQuote(tmpPath)} && '
+      'mv -f ${posixShellQuote(tmpPath)} ${posixShellQuote(dstPath)}';
+  var stagedOk = false;
+  try {
+    final startRes = await priv.procStart(
+      command: cpCmd,
+      cwd: '/data/local/tmp',
+      shell: 'sh',
+    );
+    if (startRes['ok'] == true && startRes['process_id'] != null) {
+      final w = await priv.procWait(
+        processId: startRes['process_id'].toString(),
+        timeoutMs: 15000,
+      );
+      if (w['ok'] == true && w['exit_code'] == 0) {
+        stagedOk = true;
+      }
+    }
+  } catch (_) {}
+
+  // Fallback for vendor ROMs where `shell` (UID 2000) cannot read `Android/data/`
+  // or when the binary lives in app-private `/data/user/0/`: push bytes over loopback.
+  if (!stagedOk) {
+    final bytes = await sourceBinary.readAsBytes();
+    await priv.fsWriteBytes(tmpPath, bytes, createParents: true);
+    final fixRes = await priv.procStart(
+      command: 'mkdir -p ${posixShellQuote(kAndroidExecRunDir)} && '
+          'chmod 755 ${posixShellQuote(tmpPath)} && '
+          'mv -f ${posixShellQuote(tmpPath)} ${posixShellQuote(dstPath)}',
+      cwd: '/data/local/tmp',
+      shell: 'sh',
+    );
+    if (fixRes['ok'] != true || fixRes['process_id'] == null) {
+      throw StateError(
+        '通过特权通道部署 $exeName 失败: ${fixRes['error'] ?? 'procStart failed'}',
+      );
+    }
+    final w = await priv.procWait(
+      processId: fixRes['process_id'].toString(),
+      timeoutMs: 10000,
+    );
+    if (w['ok'] != true || w['exit_code'] != 0) {
+      throw StateError('设置 $exeName 可执行权限失败 (code=${w['exit_code']})');
+    }
+  }
+
+  return dstPath;
+}
+
+/// Writes a small config/secret text file into Android `/data/local/tmp/...`
+/// via the active Shizuku/Root daemon and optionally restricts mode (e.g. `600`).
+Future<void> stageAndroidTextFile(
+  String targetPath,
+  String content, {
+  String? chmodMode,
+}) async {
+  final priv = PrivilegedExecutor.instance;
+  await priv.fsWriteBytes(
+    targetPath,
+    utf8.encode(content),
+    createParents: true,
+  );
+  if (chmodMode != null && chmodMode.isNotEmpty) {
+    final r = await priv.procStart(
+      command: 'chmod ${posixShellQuote(chmodMode)} ${posixShellQuote(targetPath)}',
+      cwd: '/data/local/tmp',
+      shell: 'sh',
+    );
+    if (r['ok'] == true && r['process_id'] != null) {
+      await priv.procWait(
+        processId: r['process_id'].toString(),
+        timeoutMs: 5000,
+      );
+    }
+  }
+}
+
+/// Runs a short-lived probe (such as `--version`) on a native binary,
+/// transparently staging via Shizuku/Root on Android when active.
+Future<String?> runBinaryVersionProbe(
+  File binary,
+  List<String> args, {
+  Duration timeout = const Duration(seconds: 4),
+}) async {
+  if (!binary.existsSync()) return null;
+  if (!Platform.isAndroid || isAndroidDirectExecutablePath(binary.path)) {
+    final res = await Process.run(
+      binary.path,
+      args,
+      runInShell: false,
+    ).timeout(timeout);
+    return '${res.stdout}\n${res.stderr}'.trim();
+  }
+  final priv = PrivilegedExecutor.instance;
+  if (!priv.isActive) return null;
+  try {
+    final staged = await stageAndroidExecutable(binary);
+    final cmd = [
+      posixShellQuote(staged),
+      ...args.map(posixShellQuote),
+    ].join(' ');
+    final startRes = await priv.procStart(
+      command: cmd,
+      cwd: '/data/local/tmp',
+      shell: 'sh',
+    );
+    if (startRes['ok'] != true || startRes['process_id'] == null) return null;
+    final waitRes = await priv.procWait(
+      processId: startRes['process_id'].toString(),
+      timeoutMs: timeout.inMilliseconds,
+    );
+    if (waitRes['ok'] == true && waitRes['lines'] is List) {
+      return (waitRes['lines'] as List).map((e) => e.toString()).join('\n').trim();
+    }
+  } catch (_) {}
+  return null;
+}
+
+/// Unified subprocess wrapper for long-running tunnel daemons (`playitd`,
+/// `cloudflared`). Runs directly via `dart:io` [Process.start] on desktop and
+/// transparently delegates to Android's Shizuku/Root [PrivilegedExecutor]
+/// (staging into `/data/local/tmp/agent_mcp_bin/`) when running on Android.
+class ManagedBinaryProcess {
+  final Process? _directProc;
+  final String? _privProcessId;
+  final int pid;
+  final Completer<int> _exitCompleter = Completer<int>();
+  final List<void Function(String)> _lineListeners = [];
+  Timer? _pollTimer;
+  int _pollTicks = 0;
+  int _seenLineCount = 0;
+  bool _polling = false;
+  bool _killed = false;
+
+  ManagedBinaryProcess._direct(Process proc)
+      : _directProc = proc,
+        _privProcessId = null,
+        pid = proc.pid {
+    Win32ProcessJobGuard.instance.attachPid(proc.pid);
+    proc.stdout
+        .transform(const Utf8Decoder(allowMalformed: true))
+        .transform(const LineSplitter())
+        .listen(_emitLine, onError: (_) {});
+    proc.stderr
+        .transform(const Utf8Decoder(allowMalformed: true))
+        .transform(const LineSplitter())
+        .listen(_emitLine, onError: (_) {});
+    unawaited(
+      proc.exitCode.then((rc) {
+        if (!_exitCompleter.isCompleted) {
+          _exitCompleter.complete(rc);
+        }
+      }),
+    );
+  }
+
+  ManagedBinaryProcess._privileged(String processId, this.pid)
+      : _directProc = null,
+        _privProcessId = processId {
+    _scheduleNextPoll();
+  }
+
+  bool get isPrivileged => _privProcessId != null;
+
+  Future<int> get exitCode => _exitCompleter.future;
+
+  void listenLines(void Function(String line) onLine) {
+    _lineListeners.add(onLine);
+  }
+
+  void _emitLine(String line) {
+    for (final cb in List<void Function(String)>.from(_lineListeners)) {
+      try {
+        cb(line);
+      } catch (_) {}
+    }
+  }
+
+  void _scheduleNextPoll() {
+    if (_exitCompleter.isCompleted || _killed || _privProcessId == null) return;
+    final delay = _pollTicks < 15
+        ? const Duration(milliseconds: 400)
+        : const Duration(milliseconds: 1500);
+    _pollTimer?.cancel();
+    _pollTimer = Timer(delay, _pollOnce);
+  }
+
+  Future<void> _pollOnce() async {
+    if (_polling || _exitCompleter.isCompleted || _privProcessId == null) return;
+    _polling = true;
+    _pollTicks++;
+    try {
+      final res = await PrivilegedExecutor.instance.procManage(
+        action: 'read',
+        processId: _privProcessId,
+        tailLines: 200,
+      );
+      if (res['ok'] != true) {
+        if (!_exitCompleter.isCompleted) {
+          _exitCompleter.complete(-1);
+        }
+        return;
+      }
+      final rawLines = res['lines'];
+      if (rawLines is List) {
+        final lines = rawLines.map((e) => e.toString()).toList();
+        if (lines.length > _seenLineCount) {
+          for (var i = _seenLineCount; i < lines.length; i++) {
+            _emitLine(lines[i]);
+          }
+          _seenLineCount = lines.length;
+        }
+      }
+      final running = res['running'] == true;
+      if (!running) {
+        final rc = int.tryParse('${res['exit_code'] ?? -1}') ?? -1;
+        if (!_exitCompleter.isCompleted) {
+          _exitCompleter.complete(rc);
+        }
+        return;
+      }
+    } catch (_) {
+      if (!PrivilegedExecutor.instance.isActive && !_exitCompleter.isCompleted) {
+        _exitCompleter.complete(-1);
+        return;
+      }
+    } finally {
+      _polling = false;
+    }
+    _scheduleNextPoll();
+  }
+
+  Future<void> kill() async {
+    _killed = true;
+    _pollTimer?.cancel();
+    _pollTimer = null;
+    if (_directProc != null) {
+      if (Platform.isWindows) {
+        try {
+          await Process.run('taskkill', ['/F', '/T', '/PID', '${_directProc.pid}']);
+        } catch (_) {
+          _directProc.kill();
+        }
+      } else {
+        _directProc.kill();
+      }
+    } else if (_privProcessId != null) {
+      try {
+        await PrivilegedExecutor.instance.procManage(
+          action: 'kill',
+          processId: _privProcessId,
+        );
+      } catch (_) {}
+      if (!_exitCompleter.isCompleted) {
+        _exitCompleter.complete(-1);
+      }
+    }
+  }
+
+  /// Launches [binary] with [args] and optional [environment].
+  /// On Android, automatically stages into `/data/local/tmp/agent_mcp_bin/`
+  /// and runs via Shizuku/Root (`exec <staged> ...`) unless [binary] already
+  /// resides in `nativeLibraryDir` or a system executable partition.
+  static Future<ManagedBinaryProcess> start(
+    File binary,
+    List<String> args, {
+    Map<String, String>? environment,
+    String? preRunShellSnippet,
+  }) async {
+    if (!Platform.isAndroid || isAndroidDirectExecutablePath(binary.path)) {
+      final proc = await Process.start(
+        binary.path,
+        args,
+        environment: environment,
+      );
+      return ManagedBinaryProcess._direct(proc);
+    }
+
+    final stagedPath = await stageAndroidExecutable(binary);
+    final execCmd = [
+      'exec',
+      posixShellQuote(stagedPath),
+      ...args.map(posixShellQuote),
+    ].join(' ');
+    final fullCmd =
+        (preRunShellSnippet != null && preRunShellSnippet.trim().isNotEmpty)
+            ? '${preRunShellSnippet.trim()}; $execCmd'
+            : execCmd;
+
+    final startRes = await PrivilegedExecutor.instance.procStart(
+      command: fullCmd,
+      cwd: '/data/local/tmp',
+      shell: 'sh',
+      env: environment,
+    );
+    if (startRes['ok'] != true || startRes['process_id'] == null) {
+      throw StateError(
+        (startRes['error'] ?? '通过 Shizuku/Root 启动进程失败').toString(),
+      );
+    }
+    final procId = startRes['process_id'].toString();
+    final childPid = int.tryParse('${startRes['pid'] ?? -1}') ?? -1;
+    return ManagedBinaryProcess._privileged(procId, childPid);
   }
 }
