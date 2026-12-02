@@ -832,7 +832,7 @@ class _ServiceSetupPageState extends State<ServiceSetupPage>
           ),
           child: LayoutBuilder(
             builder: (ctx, box) {
-              final isNarrow = box.maxWidth < 480;
+              final isNarrow = box.maxWidth < 700;
               final badge = Stack(
                 clipBehavior: Clip.none,
                 children: [
@@ -983,7 +983,12 @@ class _ServiceSetupPageState extends State<ServiceSetupPage>
                   const SizedBox(width: 16),
                   metaCol,
                   const SizedBox(width: 14),
-                  actionsWrap,
+                  // Cap the action cluster so the brand/version column can never
+                  // be squeezed down to a one-character-wide sliver.
+                  ConstrainedBox(
+                    constraints: BoxConstraints(maxWidth: box.maxWidth * 0.6),
+                    child: actionsWrap,
+                  ),
                 ],
               );
             },

@@ -3086,19 +3086,20 @@ class _PrismWindowCaptionButtonState extends State<PrismWindowCaptionButton> {
         child: GestureDetector(
           behavior: HitTestBehavior.opaque,
           onTapDown: active ? (_) => setState(() => _pressed = true) : null,
-          onTapUp: active
-              ? (_) {
+          onTap: active
+              ? () {
                   setState(() => _pressed = false);
                   widget.onTap?.call();
                 }
               : null,
-          onTapCancel: () => setState(() => _pressed = false),
+          onTapCancel: active ? () => setState(() => _pressed = false) : null,
           child: AnimatedContainer(
             duration: PrismMotion.duration(
               context,
               const Duration(milliseconds: 110),
             ),
             width: 42,
+            height: 32,
             color: bg,
             alignment: Alignment.center,
             child: PrismFadeBox(
