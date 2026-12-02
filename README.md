@@ -1,4 +1,4 @@
-# Agent MCP v3.5.8
+# Agent MCP v3.5.9
 
 [中文](README.md) | [English](README.en.md)
 
@@ -12,10 +12,10 @@
 >
 > 眼前的开发电脑早已不缺本地编程助手；但当你的代码、算力、容器或测试环境位于**远端 Linux 云服务器、内网 GPU 主机、NAS 或手头的 Android 手机**上时，本地 `stdio` 工具便触碰到了物理边界。
 >
-> **Agent MCP v3.5.8** 基于原生 **Dart & Flutter** 构建，**零 Python / Node.js 运行时依赖**，单文件解压即跑。把它部署到任意服务器、主机或手机上，你的主力电脑（Claude、Cursor、Gemini Web、Codex、Antigravity）以及**自研 Python / TypeScript Agent 程序**即可通过标准 **Streamable HTTP (`/mcp`)** 远程读写补丁、守护长任务、经跳板调用内网子服务，还能**通过 `manage_expose` 一键开启外部预览链接或零 Token 双向收发二进制大文件**。
+> **Agent MCP v3.5.9** 基于原生 **Dart & Flutter** 构建，**零 Python / Node.js 运行时依赖**，单文件解压即跑。把它部署到任意服务器、主机或手机上，你的主力电脑（Claude、Cursor、Gemini Web、Codex、Antigravity）以及**自研 Python / TypeScript Agent 程序**即可通过标准 **Streamable HTTP (`/mcp`)** 远程读写补丁、守护长任务、经跳板调用内网子服务，还能**通过 `manage_expose` 一键开启外部预览链接或零 Token 双向收发二进制大文件**。
 
 <p align="center">
-  <img src="assets/previews/hero_overview.png" width="96%" alt="Agent MCP v3.5.8 跨设备远程执行节点总览">
+  <img src="assets/previews/hero_overview.png" width="96%" alt="Agent MCP v3.5.9 跨设备远程执行节点总览">
 </p>
 
 ## 快速下载与安装
@@ -37,14 +37,14 @@
 
 | 目标设备平台 | 网盘子目录与发行包文件名 | 适用场景说明 |
 | :--- | :--- | :--- |
-| **Windows 10 / 11 桌面安装版 (x64)** | `windows/x64/AgentMCP-v3.5.8-windows-x64-sfx.exe` | 真 Dart / Flutter 同源硬件加速安装向导（`--installer`），含桌面控制台、Web 管理台与 `agent-mcp.exe` CLI |
-| **Windows 10 / 11 免安装绿色版 (x64)** | `windows/x64/AgentMCP-v3.5.8-windows-x64-portable.zip` | 解压即用，全部配置与日志收敛在当前目录（另含 `windows/x64/*-cli.zip` 与 `windows/arm64/*-cli.zip`） |
-| **macOS 桌面端 (Apple Silicon M 系列)** | `macos/arm64/AgentMCP-v3.5.8-macos-arm64.dmg` | 原生 macOS 玻璃质感桌面应用（同目录另提供免挂载 `*-app.zip` 与 `*-cli.tar.gz`） |
-| **macOS 桌面端 (Intel x64)** | `macos/x64/AgentMCP-v3.5.8-macos-x64.dmg` | 适用于 Intel 芯片 Mac 的原生桌面 `.dmg` 镜像（同目录另提供 `*-app.zip` 与 `*-cli.tar.gz`） |
-| **Linux 桌面端 (x64 / ARM64 GTK3 GUI)** | `linux/x64/AgentMCP-v3.5.8-linux-x64-gui.tar.gz` | 原生 GTK3 图形桌面控制台 + `agent-mcp` CLI + `install-desktop.sh`（ARM64 位于 `linux/arm64/`） |
-| **Linux 服务器 / GPU 机 / NAS (CLI)** | `linux/x64/AgentMCP-v3.5.8-linux-x64-cli.tar.gz` | **无头服务端首选**：零依赖原生 `agent-mcp` 单文件 + `web_dashboard/`，支持 `systemd` 常驻（ARM64 位于 `linux/arm64/`） |
-| **Android 手机 / 平板 (ARM64 推荐)** | `android/arm64-v8a/AgentMCP-v3.5.8-android-arm64-v8a.apk` | 固定签名正式版，适用于主流 64 位真机（32 位与模拟器分别位于 `android/armeabi-v7a/` 与 `android/x86_64/`） |
-| **Android 全架构通用版** | `android/universal/AgentMCP-v3.5.8-android-universal.apk` | 固定签名正式版，同时包含 `arm64-v8a`、`armeabi-v7a` 与 `x86_64` |
+| **Windows 10 / 11 桌面安装版 (x64)** | `windows/x64/AgentMCP-v3.5.9-windows-x64-sfx.exe` | 真 Dart / Flutter 同源硬件加速安装向导（`--installer`），含桌面控制台、Web 管理台与 `agent-mcp.exe` CLI |
+| **Windows 10 / 11 免安装绿色版 (x64)** | `windows/x64/AgentMCP-v3.5.9-windows-x64-portable.zip` | 解压即用，全部配置与日志收敛在当前目录（另含 `windows/x64/*-cli.zip` 与 `windows/arm64/*-cli.zip`） |
+| **macOS 桌面端 (Apple Silicon M 系列)** | `macos/arm64/AgentMCP-v3.5.9-macos-arm64.dmg` | 原生 macOS 玻璃质感桌面应用（同目录另提供免挂载 `*-app.zip` 与 `*-cli.tar.gz`） |
+| **macOS 桌面端 (Intel x64)** | `macos/x64/AgentMCP-v3.5.9-macos-x64.dmg` | 适用于 Intel 芯片 Mac 的原生桌面 `.dmg` 镜像（同目录另提供 `*-app.zip` 与 `*-cli.tar.gz`） |
+| **Linux 桌面端 (x64 / ARM64 GTK3 GUI)** | `linux/x64/AgentMCP-v3.5.9-linux-x64-gui.tar.gz` | 原生 GTK3 图形桌面控制台 + `agent-mcp` CLI + `install-desktop.sh`（ARM64 位于 `linux/arm64/`） |
+| **Linux 服务器 / GPU 机 / NAS (CLI)** | `linux/x64/AgentMCP-v3.5.9-linux-x64-cli.tar.gz` | **无头服务端首选**：零依赖原生 `agent-mcp` 单文件 + `web_dashboard/`，支持 `systemd` 常驻（ARM64 位于 `linux/arm64/`） |
+| **Android 手机 / 平板 (ARM64 推荐)** | `android/arm64-v8a/AgentMCP-v3.5.9-android-arm64-v8a.apk` | 固定签名正式版，适用于主流 64 位真机（32 位与模拟器分别位于 `android/armeabi-v7a/` 与 `android/x86_64/`） |
+| **Android 全架构通用版** | `android/universal/AgentMCP-v3.5.9-android-universal.apk` | 固定签名正式版，同时包含 `arm64-v8a`、`armeabi-v7a` 与 `x86_64` |
 
 </details>
 
@@ -62,7 +62,7 @@
 
 ## 为什么选择 Agent MCP？（典型跨设备场景）
 
-| 常见痛点场景 | 传统做法的局限 | Agent MCP v3.5.8 的解决方式 |
+| 常见痛点场景 | 传统做法的局限 | Agent MCP v3.5.9 的解决方式 |
 | :--- | :--- | :--- |
 | **电脑端 AI 调试远端 Linux 云服务器 / GPU 机** | 需在服务器配复杂 Python/Node 环境，或靠粗粒度 SSH 命令整文件覆盖，内网数据库不敢开公网 | 单文件解压 + `agent-mcp init` 10 秒上线（自带 `/dashboard/` 网页管理台与 `systemd` 守护），支持行级精准补丁、`undo_edit` 秒撤回与后台进程托管 |
 | **自研 Python / TS Agent 程序调度多台机器** | 需自己封装一套私有 RPC 接口、鉴权、命令超时回收与文件编码处理 | 原生兼容官方 MCP SDK（`streamablehttp_client` / `StreamableHTTPClientTransport`），几行代码即可安全调用远端主机与手机上的 22 项标准工具 |
@@ -77,7 +77,7 @@
 
 ```bash
 # 1. 从 GitHub Releases 发布页提供的下载渠道获取对应发行包并解压（内置 agent-mcp 单文件与 web_dashboard 网页前端）
-tar -xzf AgentMCP-v3.5.8-linux-x64-cli.tar.gz
+tar -xzf AgentMCP-v3.5.9-linux-x64-cli.tar.gz
 
 # 2. 一行初始化：监听全网卡、自动识别局域网与 Tailscale IP、生成高强 Bearer Key
 ./agent-mcp init --name gpu-server-01 --host 0.0.0.0 -p 8778 --auth bearer --generate-key

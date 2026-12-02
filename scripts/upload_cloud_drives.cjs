@@ -13,8 +13,8 @@
  *
  * Usage:
  *   node scripts/upload_cloud_drives.cjs --status --refresh
- *   node scripts/upload_cloud_drives.cjs --tag v3.5.8 --clean-old
- *   node scripts/upload_cloud_drives.cjs --tag v3.5.8 --drives quark,baidu,uc,139
+ *   node scripts/upload_cloud_drives.cjs --tag v3.5.9 --clean-old
+ *   node scripts/upload_cloud_drives.cjs --tag v3.5.9 --drives quark,baidu,uc,139
  */
 
 const fs = require('fs');
@@ -867,7 +867,7 @@ function parseArgs(argv) {
     refresh: false,
     cleanOld: false,
     method: 'auto',
-    tag: 'v3.5.8',
+    tag: 'v3.5.9',
     drives: null,
     onlyOs: null,
   };
