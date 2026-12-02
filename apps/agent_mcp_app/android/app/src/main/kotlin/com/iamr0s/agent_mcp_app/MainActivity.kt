@@ -167,10 +167,12 @@ class MainActivity : FlutterActivity() {
                 "getPaths" -> {
                     val intDir = filesDir.absolutePath
                     val extDir = getExternalFilesDir(null)?.absolutePath ?: intDir
+                    val nativeDir = applicationInfo.nativeLibraryDir ?: ""
                     result.success(
                         mapOf(
                             "filesDir" to intDir,
                             "externalFilesDir" to extDir,
+                            "nativeLibraryDir" to nativeDir,
                             "lanIps" to queryLanIpv4s(),
                             "networkInterfaces" to queryNetworkEntries(),
                             "privilege" to pm.buildStatusMap()

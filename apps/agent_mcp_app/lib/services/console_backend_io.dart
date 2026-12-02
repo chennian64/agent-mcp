@@ -384,8 +384,12 @@ class _IoConsoleBackend extends ConsoleBackend {
       if (raw is Map) {
         final extDir = (raw['externalFilesDir'] ?? '').toString().trim();
         final intDir = (raw['filesDir'] ?? '').toString().trim();
+        final nativeDir = (raw['nativeLibraryDir'] ?? '').toString().trim();
         if (intDir.isNotEmpty) {
           PrivilegedExecutor.instance.appInternalDir = intDir;
+        }
+        if (nativeDir.isNotEmpty) {
+          PrivilegedExecutor.instance.appNativeLibDir = nativeDir;
         }
         final chosenRoot = extDir.isNotEmpty ? extDir : intDir;
         if (chosenRoot.isNotEmpty) {
@@ -590,6 +594,10 @@ class _IoConsoleBackend extends ConsoleBackend {
             );
             if (res is Map) {
               PrivilegedExecutor.instance.updateFromNativeMap(res);
+              if (PrivilegedExecutor.instance.isActive) {
+                unawaited(warmCloudflaredVersionAsync());
+                unawaited(warmPlayitVersionAsync());
+              }
               await _syncAndroidForegroundService();
               _refreshSignal.value++;
             }

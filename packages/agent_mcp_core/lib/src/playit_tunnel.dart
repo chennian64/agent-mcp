@@ -8,14 +8,15 @@ import 'package:archive/archive.dart';
 import 'package:path/path.dart' as p;
 
 import 'config.dart';
-import 'process_tools.dart';
+import 'privileged_exec.dart';
 
 const String kPlayitApiBase = 'https://api.playit.gg';
 
 Map<String, dynamic> getPlayitDownloadInfo() {
   final binDir = StoragePaths.instance.binDir;
   final arch = Platform.version.toLowerCase();
-  final isArm = arch.contains('arm64') || arch.contains('aarch64');
+  final isArm64 = arch.contains('arm64') || arch.contains('aarch64');
+  final isArm32 = !isArm64 && arch.contains('arm');
 
   String asset;
   File target;
@@ -26,7 +27,9 @@ Map<String, dynamic> getPlayitDownloadInfo() {
     asset = 'playit-macos-universal.tar.gz';
     target = File(p.join(binDir.path, 'playitd'));
   } else {
-    asset = isArm ? 'playit-linux-aarch64' : 'playit-linux-amd64';
+    asset = isArm64
+        ? 'playit-linux-aarch64'
+        : (isArm32 ? 'playit-linux-armv7' : 'playit-linux-amd64');
     target = File(p.join(binDir.path, 'playitd'));
   }
 
@@ -40,6 +43,13 @@ Map<String, dynamic> getPlayitDownloadInfo() {
 }
 
 File? findPlayitd() {
+  if (Platform.isAndroid) {
+    final nativeDir = PrivilegedExecutor.instance.appNativeLibDir.trim();
+    if (nativeDir.isNotEmpty) {
+      final bundled = File(p.join(nativeDir, 'libplayitd.so'));
+      if (bundled.existsSync()) return bundled;
+    }
+  }
   final exeNames = Platform.isWindows
       ? const ['playitd.exe', 'playit.exe']
       : const ['playitd', 'playit'];
@@ -102,12 +112,12 @@ Future<String> warmPlayitVersionAsync([File? binary]) async {
   try {
     final baseName = p.basenameWithoutExtension(bin.path).toLowerCase();
     final args = baseName == 'playit' ? const ['version'] : const ['--version'];
-    final res = await Process.run(
-      bin.path,
+    final out = await runBinaryVersionProbe(
+      bin,
       args,
-      runInShell: false,
-    ).timeout(const Duration(seconds: 4));
-    final out = '${res.stdout}\n${res.stderr}'.trim();
+      timeout: const Duration(seconds: 4),
+    );
+    if (out == null) return _cachedPlayitVer;
     final m = RegExp(r'([0-9]+\.[0-9]+\.[0-9]+)').firstMatch(out);
     final ver = m != null ? m.group(1)! : '2.0';
     _cachedPlayitPath = bin.path;
@@ -280,7 +290,7 @@ class _PlayitClaimSession {
 
 class _PlayitProc {
   final String profileId;
-  final Process proc;
+  final ManagedBinaryProcess proc;
   final File secretFile;
   int localPort;
   String liveUrl = '';
@@ -740,6 +750,14 @@ class PlayitManager {
     }
     try {
       localBin.deleteSync();
+      if (Platform.isAndroid && PrivilegedExecutor.instance.isActive) {
+        try {
+          await PrivilegedExecutor.instance.fsOp(
+            action: 'delete',
+            src: '$kAndroidExecBinDir/$exe',
+          );
+        } catch (_) {}
+      }
       _cachedPlayitPath = '';
       _cachedPlayitVer = '';
       return {'ok': true, 'message': '已移除本地 playitd 副本'};
@@ -1354,43 +1372,83 @@ class PlayitManager {
 
     await stopTunnel(pid);
 
-    final certDir = resolvePlayitCertDir(pid)..createSync(recursive: true);
-    final logFile = resolvePlayitLogFile(pid);
-    logFile.parent.createSync(recursive: true);
-
     final cleanKeyId = sanitizePlayitProfileKey(pid);
-    final socketArg = Platform.isWindows
-        ? r'\\.\pipe\agent-mcp-playit-' '$cleanKeyId'
-        : p.join(
+    final useAndroidPrivRunDir =
+        Platform.isAndroid && !isAndroidDirectExecutablePath(binary.path);
+
+    String runtimeSecretPath;
+    String runtimeCertDir;
+    String runtimeLogPath;
+    String socketArg;
+    String? preRunSnippet;
+
+    try {
+      if (useAndroidPrivRunDir) {
+        // Validate Shizuku/Root availability & stage binary before preparing runtime dir.
+        await stageAndroidExecutable(binary);
+        final runBase = '$kAndroidExecRunDir/playit_$cleanKeyId';
+        runtimeSecretPath = '$runBase/playit.toml';
+        runtimeCertDir = '$runBase/certs';
+        runtimeLogPath = '$runBase/playit.log';
+        socketArg = '$runBase/playit.sock';
+        await stageAndroidTextFile(
+          runtimeSecretPath,
+          'secret_key = "${verifiedKey.trim().toLowerCase()}"\n',
+          chmodMode: '600',
+        );
+        preRunSnippet = 'mkdir -p ${posixShellQuote(runtimeCertDir)} && '
+            'rm -f ${posixShellQuote(socketArg)}';
+      } else {
+        final certDir = resolvePlayitCertDir(pid)..createSync(recursive: true);
+        final logFile = resolvePlayitLogFile(pid);
+        logFile.parent.createSync(recursive: true);
+        runtimeSecretPath = secretFile.path;
+        runtimeCertDir = certDir.path;
+        runtimeLogPath = logFile.path;
+        if (Platform.isWindows) {
+          socketArg = r'\\.\pipe\agent-mcp-playit-' '$cleanKeyId';
+        } else if (Platform.isAndroid &&
+            PrivilegedExecutor.instance.appInternalDir.isNotEmpty) {
+          final runDir = Directory(
+            p.join(PrivilegedExecutor.instance.appInternalDir, 'playit_run'),
+          )..createSync(recursive: true);
+          socketArg = p.join(runDir.path, 'playit_$cleanKeyId.sock');
+          try {
+            final stale = File(socketArg);
+            if (stale.existsSync()) stale.deleteSync();
+          } catch (_) {}
+        } else {
+          socketArg = p.join(
             StoragePaths.instance.dataDir.path,
             'playit',
             'playit_$cleanKeyId.sock',
           );
+        }
+      }
 
-    final baseExe = p.basenameWithoutExtension(binary.path).toLowerCase();
-    final List<String> args = baseExe == 'playit'
-        ? <String>['--stdout', '--socket-path', socketArg]
-        : <String>[
-            '--secret-path',
-            secretFile.path,
-            '--cert-dir',
-            certDir.path,
-            '--log-path',
-            logFile.path,
-            '--socket-path',
-            socketArg,
-          ];
+      final baseExe = p.basenameWithoutExtension(binary.path).toLowerCase();
+      final List<String> args = baseExe == 'playit'
+          ? <String>['--stdout', '--socket-path', socketArg]
+          : <String>[
+              '--secret-path',
+              runtimeSecretPath,
+              '--cert-dir',
+              runtimeCertDir,
+              '--log-path',
+              runtimeLogPath,
+              '--socket-path',
+              socketArg,
+            ];
 
-    try {
-      final proc = await Process.start(
-        binary.path,
+      final proc = await ManagedBinaryProcess.start(
+        binary,
         args,
         environment: {
-          'SECRET_KEY_FILE': secretFile.path,
-          'CERT_DIR': certDir.path,
+          'SECRET_KEY_FILE': runtimeSecretPath,
+          'CERT_DIR': runtimeCertDir,
         },
+        preRunShellSnippet: preRunSnippet,
       );
-      Win32ProcessJobGuard.instance.attachPid(proc.pid);
       final tp = _PlayitProc(
         profileId: pid,
         proc: proc,
@@ -1424,14 +1482,7 @@ class PlayitManager {
         }
       }
 
-      proc.stdout
-          .transform(const Utf8Decoder(allowMalformed: true))
-          .transform(const LineSplitter())
-          .listen(handleLine, onError: (_) {});
-      proc.stderr
-          .transform(const Utf8Decoder(allowMalformed: true))
-          .transform(const LineSplitter())
-          .listen(handleLine, onError: (_) {});
+      proc.listenLines(handleLine);
 
       unawaited(() async {
         await Future<void>.delayed(const Duration(milliseconds: 1200));
@@ -1496,6 +1547,8 @@ class PlayitManager {
         'mode': 'playit',
         'secret_path': secretFile.path,
       };
+    } on StateError catch (e) {
+      return {'ok': false, 'error': e.message};
     } catch (e) {
       return {'ok': false, 'error': '启动 playitd 失败: $e'};
     }
@@ -1507,15 +1560,7 @@ class PlayitManager {
       tp.stopped = true;
       tp.syncTimer?.cancel();
       if (!tp.exited) {
-        if (Platform.isWindows) {
-          try {
-            await Process.run('taskkill', ['/F', '/T', '/PID', '${tp.proc.pid}']);
-          } catch (_) {
-            tp.proc.kill();
-          }
-        } else {
-          tp.proc.kill();
-        }
+        await tp.proc.kill();
       }
       onStateChanged?.call();
     }

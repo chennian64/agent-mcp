@@ -1,5 +1,21 @@
 # Changelog
 
+## [v3.5.9] — Android Root-Free Shizuku/Root Tunnel Execution (`playitd` & `cloudflared` `/data/local/tmp` Auto-Staging)
+
+### 中文更新说明
+
+- **彻底修复 Android 10+ 上启动 `playitd` / `cloudflared` 报 `Permission denied`（SELinux W^X 与 `noexec` 限制）**：
+  - **免 Root 借道 Shizuku / Root 自动部署与执行（零 APK 体积膨胀）**：新增统一的 `ManagedBinaryProcess` 与 `/data/local/tmp/agent_mcp_bin/` 自动同步托管机制；启动 `playitd` 或 `cloudflared` 时自动原子复制并赋权 `chmod 755`（遇严格厂商 ROM 无法由 `shell` 直读 `Android/data/` 时自动回退本地回环写入），并以 `exec` 方式拉起，关闭时彻底清理无僵尸子进程。
+  - **修复 `playitd` Unix Socket（`--socket-path`）与运行时目录**：持久化密钥文件仍保存在应用数据目录（重启不丢失）；在 Android 特权模式下运行时自动将 `playit.toml`（`600`）、`--cert-dir`、`--log-path` 与 `--socket-path` 落盘到 `/data/local/tmp/agent_mcp_run/playit_<id>/`，避开 FUSE 外部存储不支持 `AF_UNIX` 套接字的问题；未启用 Shizuku/Root 时给出清晰中文引导提示。
+  - **全隧道链路与 32 位 ARM 架构同步打通**：同步覆盖 `PlayitManager`、`TunnelManager`（Quick / Token 模式）与 `manage_expose` 临时公网隧道，补齐 32 位 ARM（`playit-linux-armv7` / `cloudflared-linux-arm`）下载适配，并在 Shizuku / Root 激活后自动刷新版本号显示，同时预留 `nativeLibraryDir` 直跑探测。
+
+### English Release Notes
+
+- **Fix Android 10+ `Permission denied` When Launching `playitd` / `cloudflared` (SELinux W^X & External Storage `noexec`)**:
+  - **Zero-Bloat Root-Free Shizuku / Root Binary Staging**: Introduces `ManagedBinaryProcess` and atomic `/data/local/tmp/agent_mcp_bin/` staging with `chmod 755` (automatically falling back to loopback byte push on strict vendor ROMs where `shell` cannot read `Android/data/`), launching via `exec` for clean termination without orphaned daemons.
+  - **Dedicated Ext4/F2FS Runtime & Unix Socket Directory**: Keeps persistent `playit.toml` secrets inside app data while staging runtime `--secret-path`, `--cert-dir`, `--log-path`, and `--socket-path` under `/data/local/tmp/agent_mcp_run/playit_<id>/` to avoid FUSE `AF_UNIX` restrictions, with clear actionable guidance when Shizuku/Root is not yet enabled.
+  - **Unified Coverage Across All Tunnels & 32-Bit ARM**: Covers `PlayitManager`, `TunnelManager` (`quick`/`token`), and `manage_expose` quick tunnels, adds `playit-linux-armv7` and `cloudflared-linux-arm` downloads, probes versions once Shizuku/Root activates, and detects `nativeLibraryDir` bundles automatically.
+
 ## [v3.5.8] — Out-of-Band HTTP Binary Data Plane (`manage_expose` Upload & Transfer Guide) & Structured Multi-Platform Cloud Mirrors
 
 ### 中文更新说明
