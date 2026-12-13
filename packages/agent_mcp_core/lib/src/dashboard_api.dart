@@ -14,6 +14,7 @@ import 'client_onboarding.dart';
 import 'config.dart';
 import 'exposure_tools.dart';
 import 'logging_utils.dart';
+import 'ngrok_tunnel.dart';
 import 'playit_tunnel.dart';
 import 'privileged_exec.dart';
 import 'sub_mcp.dart';
@@ -768,6 +769,54 @@ class DashboardHandler {
         allowAutoCreate: body['auto_create'] == true,
       );
       return _json(res);
+    }
+
+    if (apiPath == '/ngrok/install' && req.method == 'POST') {
+      var force = false;
+      var resume = false;
+      try {
+        final body = jsonDecode(await req.readAsString());
+        if (body is Map) {
+          force = body['force'] == true;
+          resume = body['resume'] == true;
+        }
+      } catch (_) {}
+      final res = await NgrokManager.instance.startNgrokDownload(
+        forceUpdate: force,
+        resume: resume,
+      );
+      return _json(res);
+    }
+
+    if (apiPath == '/ngrok/pause' && req.method == 'POST') {
+      return _json(NgrokManager.instance.pauseDownload());
+    }
+    if (apiPath == '/ngrok/cancel' && req.method == 'POST') {
+      return _json(NgrokManager.instance.cancelDownload());
+    }
+    if (apiPath == '/ngrok/uninstall' && req.method == 'POST') {
+      return _json(await NgrokManager.instance.uninstallNgrok());
+    }
+    if (apiPath == '/ngrok/import' && req.method == 'POST') {
+      final rawName = req.headers['x-filename'] ??
+          req.url.queryParameters['filename'] ??
+          'ngrok';
+      final filename = Uri.decodeComponent(rawName);
+      final bytesBuilder = BytesBuilder(copy: false);
+      await for (final chunk in req.read()) {
+        bytesBuilder.add(chunk);
+      }
+      final res = await NgrokManager.instance
+          .importNgrokBytes(filename, bytesBuilder.takeBytes());
+      return _json(res);
+    }
+    if (apiPath == '/ngrok/status' && req.method == 'GET') {
+      final saved = loadSavedConfig(config.configFile);
+      final profs = ensureProfilesInConfig(saved);
+      return _json({
+        'ok': true,
+        'component': NgrokManager.instance.getComponentStatus(profs),
+      });
     }
 
     if (apiPath == '/sub-mcps' && req.method == 'GET') {

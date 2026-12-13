@@ -38,6 +38,8 @@ class _FirstRunOnboardingDialogState extends State<FirstRunOnboardingDialog> {
   final _domainCtrl = TextEditingController();
   final _playitCustomClaimCtrl = TextEditingController();
   final _playitHostCtrl = TextEditingController();
+  final _ngrokTokenCtrl = TextEditingController();
+  final _ngrokDomainCtrl = TextEditingController();
 
   String _tunnelMode = 'quick';
   String _playitClaimMode = 'random';
@@ -56,6 +58,7 @@ class _FirstRunOnboardingDialogState extends State<FirstRunOnboardingDialog> {
   bool _probingTs = false;
   bool _installingTs = false;
   bool _downloadingCf = false;
+  bool _downloadingNgrok = false;
   bool _saving = false;
   Timer? _livePollTimer;
 
@@ -77,11 +80,14 @@ class _FirstRunOnboardingDialogState extends State<FirstRunOnboardingDialog> {
       _tunnelMode = (m == 'quick' ||
               m == 'token' ||
               m == 'playit' ||
+              m == 'ngrok' ||
               m == 'none')
           ? m
           : 'quick';
       _tokenCtrl.text = (p0['tunnel_token'] ?? '').toString();
       _domainCtrl.text = (p0['base_url'] ?? '').toString();
+      _ngrokTokenCtrl.text = (p0['ngrok_authtoken'] ?? '').toString();
+      _ngrokDomainCtrl.text = (p0['ngrok_domain'] ?? '').toString();
       _playitClaimMode =
           (p0['playit_claim_mode'] ?? 'random').toString().toLowerCase() ==
                   'custom'
@@ -101,6 +107,7 @@ class _FirstRunOnboardingDialogState extends State<FirstRunOnboardingDialog> {
       _tunnelMode = (cfgMode == 'quick' ||
               cfgMode == 'token' ||
               cfgMode == 'playit' ||
+              cfgMode == 'ngrok' ||
               cfgMode == 'none')
           ? cfgMode
           : 'quick';
@@ -128,6 +135,8 @@ class _FirstRunOnboardingDialogState extends State<FirstRunOnboardingDialog> {
     _domainCtrl.dispose();
     _playitCustomClaimCtrl.dispose();
     _playitHostCtrl.dispose();
+    _ngrokTokenCtrl.dispose();
+    _ngrokDomainCtrl.dispose();
     super.dispose();
   }
 
@@ -203,6 +212,23 @@ class _FirstRunOnboardingDialogState extends State<FirstRunOnboardingDialog> {
       await _pollRuntimeState();
     } finally {
       if (mounted) setState(() => _downloadingCf = false);
+    }
+  }
+
+  Future<void> _installNgrok() async {
+    if (_downloadingNgrok) return;
+    setState(() => _downloadingNgrok = true);
+    try {
+      final res = await widget.backend.installNgrok();
+      if (!mounted) return;
+      if (res['ok'] == true) {
+        widget.onToast('已启动 ngrok 组件下载');
+      } else {
+        widget.onToast('下载 ngrok 失败：${res['error'] ?? '未知错误'}');
+      }
+      await _pollRuntimeState();
+    } finally {
+      if (mounted) setState(() => _downloadingNgrok = false);
     }
   }
 
@@ -297,6 +323,10 @@ class _FirstRunOnboardingDialogState extends State<FirstRunOnboardingDialog> {
               pm['base_url'] = _playitDomainMode == 'custom'
                   ? _playitHostCtrl.text.trim()
                   : '';
+            } else if (_tunnelMode == 'ngrok') {
+              pm['ngrok_authtoken'] = _ngrokTokenCtrl.text.trim();
+              pm['ngrok_domain'] = _ngrokDomainCtrl.text.trim();
+              pm['base_url'] = _ngrokDomainCtrl.text.trim();
             } else if (_tunnelMode == 'quick') {
               pm['base_url'] = '';
             }
@@ -317,11 +347,17 @@ class _FirstRunOnboardingDialogState extends State<FirstRunOnboardingDialog> {
           'playit_custom_code': _playitCustomClaimCtrl.text.trim(),
           'playit_domain_mode': _playitDomainMode,
           'playit_hostname': _playitHostCtrl.text.trim(),
+          'ngrok_authtoken':
+              _tunnelMode == 'ngrok' ? _ngrokTokenCtrl.text.trim() : null,
+          'ngrok_domain':
+              _tunnelMode == 'ngrok' ? _ngrokDomainCtrl.text.trim() : null,
           'base_url': _tunnelMode == 'token'
               ? _domainCtrl.text.trim()
               : (_tunnelMode == 'playit' && _playitDomainMode == 'custom'
                   ? _playitHostCtrl.text.trim()
-                  : ''),
+                  : (_tunnelMode == 'ngrok'
+                      ? _ngrokDomainCtrl.text.trim()
+                      : '')),
           'tunnel_auto_start': true,
           'oauth_allow_all_redirects': false,
           'inherit_permissions': true,
@@ -359,6 +395,14 @@ class _FirstRunOnboardingDialogState extends State<FirstRunOnboardingDialog> {
             : const <String, dynamic>{};
         if (playitMap['installed'] != true) {
           await widget.backend.installPlayit();
+        }
+        await widget.backend.startTunnel('default');
+      } else if (_tunnelMode == 'ngrok') {
+        final ngrokMap = _tunnelInfo['ngrok'] is Map
+            ? Map<String, dynamic>.from(_tunnelInfo['ngrok'] as Map)
+            : const <String, dynamic>{};
+        if (ngrokMap['installed'] != true) {
+          await widget.backend.installNgrok();
         }
         await widget.backend.startTunnel('default');
       } else {
@@ -400,6 +444,16 @@ class _FirstRunOnboardingDialogState extends State<FirstRunOnboardingDialog> {
         : const <String, dynamic>{};
     final cfDlActive = cfInstallMap['active'] == true;
     final cfDlPct = int.tryParse('${cfInstallMap['percent'] ?? 0}') ?? 0;
+    final ngrokMap = _tunnelInfo['ngrok'] is Map
+        ? Map<String, dynamic>.from(_tunnelInfo['ngrok'] as Map)
+        : const <String, dynamic>{};
+    final ngrokInstalled = ngrokMap['installed'] == true;
+    final ngrokVer = (ngrokMap['version'] ?? '').toString().trim();
+    final ngrokInstallMap = ngrokMap['install'] is Map
+        ? Map<String, dynamic>.from(ngrokMap['install'] as Map)
+        : const <String, dynamic>{};
+    final ngrokDlActive = ngrokInstallMap['active'] == true;
+    final ngrokDlPct = int.tryParse('${ngrokInstallMap['percent'] ?? 0}') ?? 0;
     final liveQuickUrl = _extractDefaultQuickUrl();
 
     final tsInstalled = _tsStatus['cli_installed'] == true;
@@ -682,18 +736,24 @@ class _FirstRunOnboardingDialogState extends State<FirstRunOnboardingDialog> {
                                       ? (liveQuickUrl.isNotEmpty
                                           ? 'Quick 隧道已连通'
                                           : '默认推荐 · 免配置')
-                                      : (_tunnelMode == 'playit'
-                                          ? 'Playit 持久地址'
-                                          : (_tunnelMode == 'token'
-                                              ? '固定域名隧道'
-                                              : '局域网 / 组网直连')),
+                                      : (_tunnelMode == 'ngrok'
+                                          ? (liveQuickUrl.isNotEmpty
+                                              ? 'ngrok 隧道已连通'
+                                              : 'ngrok 固定域名')
+                                          : (_tunnelMode == 'playit'
+                                              ? 'Playit 持久地址'
+                                              : (_tunnelMode == 'token'
+                                                  ? '固定域名隧道'
+                                                  : '局域网 / 组网直连'))),
                                   mono: false,
                                   fg: liveQuickUrl.isNotEmpty &&
-                                          _tunnelMode == 'quick'
+                                          (_tunnelMode == 'quick' ||
+                                              _tunnelMode == 'ngrok')
                                       ? c.sage
                                       : c.clay,
                                   bg: liveQuickUrl.isNotEmpty &&
-                                          _tunnelMode == 'quick'
+                                          (_tunnelMode == 'quick' ||
+                                              _tunnelMode == 'ngrok')
                                       ? c.sageBg
                                       : c.clay.withValues(alpha: 0.11),
                                 ),
@@ -713,6 +773,7 @@ class _FirstRunOnboardingDialogState extends State<FirstRunOnboardingDialog> {
                                           value: _tunnelMode,
                                           items: const [
                                             ('quick', 'Quick 临时（默认）'),
+                                            ('ngrok', 'ngrok 固定'),
                                             ('playit', 'Playit 持久'),
                                             ('token', 'CF 固定域名'),
                                             ('none', '仅局域网'),
@@ -821,6 +882,104 @@ class _FirstRunOnboardingDialogState extends State<FirstRunOnboardingDialog> {
                                               ),
                                             ),
                                           ],
+                                        ] else if (_tunnelMode == 'ngrok') ...[
+                                          Row(
+                                            children: [
+                                              Icon(
+                                                ngrokInstalled
+                                                    ? Icons.cloud_done_rounded
+                                                    : Icons
+                                                        .cloud_download_outlined,
+                                                size: 16,
+                                                color: ngrokInstalled
+                                                    ? c.sage
+                                                    : const Color(0xFFD97706),
+                                              ),
+                                              const SizedBox(width: 8),
+                                              Expanded(
+                                                child: Text(
+                                                  ngrokInstalled
+                                                      ? 'ngrok 组件已就绪${ngrokVer.isNotEmpty ? " (v$ngrokVer)" : ""} · 绑定免费固定域名后重启公网地址不变'
+                                                      : (ngrokDlActive
+                                                          ? '正在下载 ngrok 组件 ($ngrokDlPct%)...'
+                                                          : '尚未检测到 ngrok 组件，点击右侧按钮一键下载官方 v3'),
+                                                  style: sansStyle(
+                                                    c,
+                                                    size: 12.0,
+                                                    color: c.inkSoft,
+                                                  ),
+                                                ),
+                                              ),
+                                              if (!ngrokInstalled) ...[
+                                                const SizedBox(width: 8),
+                                                PrismButton(
+                                                  label: ngrokDlActive
+                                                      ? '下载中 $ngrokDlPct%'
+                                                      : '下载组件',
+                                                  compact: true,
+                                                  loading: _downloadingNgrok ||
+                                                      ngrokDlActive,
+                                                  variant: PrismBtnVariant.clay,
+                                                  onPressed: ngrokDlActive
+                                                      ? null
+                                                      : _installNgrok,
+                                                ),
+                                              ],
+                                            ],
+                                          ),
+                                          const SizedBox(height: 10),
+                                          PrismPasswordField(
+                                            controller: _ngrokTokenCtrl,
+                                            hintText:
+                                                '粘贴 ngrok Authtoken（留空则沿用本机 ngrok.yml）',
+                                          ),
+                                          const SizedBox(height: 10),
+                                          TextField(
+                                            controller: _ngrokDomainCtrl,
+                                            style: monoStyle(
+                                              c,
+                                              size: 12.4,
+                                              color: c.ink,
+                                            ),
+                                            decoration: const InputDecoration(
+                                              isDense: true,
+                                              hintText:
+                                                  '固定域名（推荐），例如 my-agent.ngrok-free.app',
+                                            ),
+                                          ),
+                                          const SizedBox(height: 8),
+                                          Wrap(
+                                            spacing: 8,
+                                            runSpacing: 6,
+                                            children: [
+                                              PrismButton(
+                                                label: '获取 Authtoken',
+                                                compact: true,
+                                                variant: PrismBtnVariant.ghost,
+                                                leading: const Icon(
+                                                  Icons.vpn_key_outlined,
+                                                  size: 15,
+                                                ),
+                                                onPressed: () => widget.backend
+                                                    .openExternalUrl(
+                                                  'https://dashboard.ngrok.com/get-started/your-authtoken',
+                                                ),
+                                              ),
+                                              PrismButton(
+                                                label: '领取免费固定域名',
+                                                compact: true,
+                                                variant: PrismBtnVariant.ghost,
+                                                leading: const Icon(
+                                                  Icons.open_in_new_rounded,
+                                                  size: 15,
+                                                ),
+                                                onPressed: () => widget.backend
+                                                    .openExternalUrl(
+                                                  'https://dashboard.ngrok.com/domains',
+                                                ),
+                                              ),
+                                            ],
+                                          ),
                                         ] else if (_tunnelMode == 'playit') ...[
                                           PlayitClaimAndDomainCard(
                                             backend: widget.backend,

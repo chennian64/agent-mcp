@@ -13,6 +13,7 @@ import 'auth.dart';
 import 'config.dart';
 import 'file_tools.dart';
 import 'logging_utils.dart';
+import 'ngrok_tunnel.dart';
 import 'playit_tunnel.dart';
 import 'privileged_exec.dart';
 import 'qr_svg.dart';
@@ -1356,7 +1357,8 @@ class ExposureManager {
       final tst = tMap[pid];
       final tunnelRunning = tst is Map && tst['running'] == true;
 
-      if ((tmode == 'quick' || tmode == 'playit') && tunnelRunning) {
+      if ((tmode == 'quick' || tmode == 'playit' || tmode == 'ngrok') &&
+          tunnelRunning) {
         final liveUrl = (tst['live_url'] ?? tst['url'] ?? '')
             .toString()
             .trim()
@@ -1364,6 +1366,13 @@ class ExposureManager {
         if ((liveUrl.startsWith('https://') || liveUrl.startsWith('http://')) &&
             !out.contains(liveUrl)) {
           out.add(liveUrl);
+        } else if (tmode == 'ngrok') {
+          final nd = normalizeDirectBaseUrl(
+            (p['ngrok_domain'] ?? p['base_url'] ?? '').toString(),
+          );
+          if (nd.startsWith('https://') && !out.contains(nd)) {
+            out.add(nd);
+          }
         }
       } else if (tmode == 'token' && tunnelRunning) {
         final base = (p['base_url'] ?? '').toString().trim();
@@ -1947,6 +1956,7 @@ class ExposureManager {
       'public_gateway_bases': pubBases,
       'cloudflared_installed': cfInstalled,
       'playit_installed': findPlayitd() != null,
+      'ngrok_installed': findNgrok() != null,
       'active_local_ports': activePorts,
       'active_count': list.length,
       'items': list,

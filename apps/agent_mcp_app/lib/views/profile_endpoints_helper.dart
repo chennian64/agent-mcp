@@ -139,6 +139,17 @@ List<String> resolveUiProfileBaseUrls(
     final b = normalizeUiDirectBaseUrl((prof['base_url'] ?? '').toString());
     return b.isNotEmpty ? <String>[b] : const <String>[];
   }
+  if (tMode == 'ngrok') {
+    final live = (liveQuickUrl ?? '').trim().replaceAll(RegExp(r'/+$'), '');
+    if (live.isNotEmpty) return <String>[live];
+    final nDom = (prof['ngrok_domain'] ?? '').toString().trim();
+    if (nDom.isNotEmpty) {
+      final norm = normalizeUiDirectBaseUrl(nDom);
+      if (norm.isNotEmpty) return <String>[norm];
+    }
+    final b = normalizeUiDirectBaseUrl((prof['base_url'] ?? '').toString());
+    return b.isNotEmpty ? <String>[b] : const <String>[];
+  }
   if (tMode == 'token') {
     final b = normalizeUiDirectBaseUrl((prof['base_url'] ?? '').toString());
     return b.isNotEmpty ? <String>[b] : const <String>[];

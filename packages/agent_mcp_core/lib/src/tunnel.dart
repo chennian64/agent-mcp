@@ -8,6 +8,7 @@ import 'package:archive/archive.dart';
 import 'package:path/path.dart' as p;
 
 import 'config.dart';
+import 'ngrok_tunnel.dart';
 import 'playit_tunnel.dart';
 import 'privileged_exec.dart';
 
@@ -145,12 +146,12 @@ File? findCloudflared() {
     final nativeDir = PrivilegedExecutor.instance.appNativeLibDir.trim();
     if (nativeDir.isNotEmpty) {
       final bundled = File(p.join(nativeDir, 'libcloudflared.so'));
-      if (bundled.existsSync()) return bundled;
+      if (binaryFileExists(bundled)) return bundled;
     }
   }
   final exe = Platform.isWindows ? 'cloudflared.exe' : 'cloudflared';
   final localBin = File(p.join(StoragePaths.instance.binDir.path, exe));
-  if (localBin.existsSync()) return localBin;
+  if (binaryFileExists(localBin)) return localBin;
 
   final pathEnv = Platform.environment['PATH'] ?? '';
   final sep = Platform.isWindows ? ';' : ':';
@@ -158,7 +159,7 @@ File? findCloudflared() {
     final d = dir.trim();
     if (d.isEmpty) continue;
     final candidate = File(p.join(d, exe));
-    if (candidate.existsSync()) return candidate;
+    if (binaryFileExists(candidate)) return candidate;
   }
 
   if (Platform.isWindows) {
@@ -171,7 +172,7 @@ File? findCloudflared() {
     ];
     for (final sp in stdPaths) {
       final f = File(sp);
-      if (f.existsSync()) return f;
+      if (binaryFileExists(f)) return f;
     }
   } else {
     for (final sp in const [
@@ -180,7 +181,7 @@ File? findCloudflared() {
       '/usr/bin/cloudflared',
     ]) {
       final f = File(sp);
-      if (f.existsSync()) return f;
+      if (binaryFileExists(f)) return f;
     }
   }
   return null;
@@ -192,7 +193,7 @@ bool _probingCfVer = false;
 
 Future<String> warmCloudflaredVersionAsync([File? binary]) async {
   final bin = binary ?? findCloudflared();
-  if (bin == null || !bin.existsSync()) return '';
+  if (bin == null || !binaryFileExists(bin)) return '';
   if (_cachedCfPath == bin.path && _cachedCfVer.isNotEmpty) {
     return _cachedCfVer;
   }
@@ -222,7 +223,7 @@ Future<String> warmCloudflaredVersionAsync([File? binary]) async {
 }
 
 String getCloudflaredVersion(File? binary) {
-  if (binary == null || !binary.existsSync()) return '';
+  if (binary == null || !binaryFileExists(binary)) return '';
   if (_cachedCfPath == binary.path && _cachedCfVer.isNotEmpty) {
     return _cachedCfVer;
   }
@@ -256,6 +257,7 @@ class TunnelManager {
   static final TunnelManager instance = TunnelManager._();
   TunnelManager._() {
     PlayitManager.instance.onStateChanged = _persistState;
+    NgrokManager.instance.onStateChanged = _persistState;
   }
 
   final Map<String, _TunnelProc> _procs = {};
@@ -606,6 +608,9 @@ class TunnelManager {
     for (final e in PlayitManager.instance.getPersistedEntries().entries) {
       payload[e.key] = e.value;
     }
+    for (final e in NgrokManager.instance.getPersistedEntries().entries) {
+      payload[e.key] = e.value;
+    }
     try {
       StoragePaths.instance.tunnelStateFile.writeAsStringSync(
         '${const JsonEncoder.withIndent('  ').convert(payload)}\n',
@@ -635,6 +640,9 @@ class TunnelManager {
     }
 
     for (final e in PlayitManager.instance.getActiveTunnelEntries().entries) {
+      tunnels[e.key] = e.value;
+    }
+    for (final e in NgrokManager.instance.getActiveTunnelEntries().entries) {
       tunnels[e.key] = e.value;
     }
 
@@ -674,6 +682,7 @@ class TunnelManager {
       'asset': dlInfo['asset'],
       'install': getInstallStatus(),
       'playit': PlayitManager.instance.getComponentStatus(profiles),
+      'ngrok': NgrokManager.instance.getComponentStatus(profiles),
       'tunnels': tunnels,
     };
   }
@@ -686,7 +695,15 @@ class TunnelManager {
     final mode = (profile['tunnel_mode'] ?? 'none').toString().toLowerCase();
     if (mode == 'playit') {
       await _stopCloudflaredOnly(pid);
+      await NgrokManager.instance.stopTunnel(pid);
       final res = await PlayitManager.instance.startTunnel(profile, localPort);
+      _persistState();
+      return res;
+    }
+    if (mode == 'ngrok') {
+      await _stopCloudflaredOnly(pid);
+      await PlayitManager.instance.stopTunnel(pid);
+      final res = await NgrokManager.instance.startTunnel(profile, localPort);
       _persistState();
       return res;
     }
@@ -853,6 +870,7 @@ class TunnelManager {
   Future<Map<String, dynamic>> stopTunnel(String profileId) async {
     await _stopCloudflaredOnly(profileId);
     await PlayitManager.instance.stopTunnel(profileId);
+    await NgrokManager.instance.stopTunnel(profileId);
     _persistState();
     return {'ok': true};
   }
@@ -877,6 +895,13 @@ class TunnelManager {
         if (readPlayitSecretKey(secFile) != null && findPlayitd() != null) {
           await startTunnel(prof, localPort);
         }
+      } else if (mode == 'ngrok') {
+        final tok = sanitizeNgrokAuthtoken(
+          (prof['ngrok_authtoken'] ?? '').toString(),
+        );
+        if (findNgrok() != null && (tok.isNotEmpty || hasSystemNgrokConfig())) {
+          await startTunnel(prof, localPort);
+        }
       }
     }
   }
@@ -886,6 +911,7 @@ class TunnelManager {
       await _stopCloudflaredOnly(pid);
     }
     await PlayitManager.instance.stopAll();
+    await NgrokManager.instance.stopAll();
     _persistState();
   }
 }

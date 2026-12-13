@@ -266,12 +266,14 @@ class ConfigSnapshotManager {
       cfg.remove('api_key');
       cfg.remove('oauth_client_secret');
       cfg.remove('tunnel_token');
+      cfg.remove('ngrok_authtoken');
       if (cfg['profiles'] is List) {
         cfg['profiles'] = (cfg['profiles'] as List).whereType<Map>().map((p) {
           final m = Map<String, dynamic>.from(p);
           m.remove('api_key');
           m.remove('oauth_client_secret');
           m.remove('tunnel_token');
+          m.remove('ngrok_authtoken');
           return m;
         }).toList();
       }

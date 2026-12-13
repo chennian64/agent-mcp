@@ -96,6 +96,8 @@ class _ExposureSharePageState extends State<ExposureSharePage> {
       widget.exposureSummary['cloudflared_installed'] == true;
   bool get _playitInstalled =>
       widget.exposureSummary['playit_installed'] == true;
+  bool get _ngrokInstalled =>
+      widget.exposureSummary['ngrok_installed'] == true;
   int get _defaultTtl =>
       int.tryParse('${widget.exposureSummary['default_ttl_minutes'] ?? 120}') ??
       120;
@@ -259,6 +261,9 @@ class _ExposureSharePageState extends State<ExposureSharePage> {
     final playitSummary = _playitInstalled
         ? 'playitd 已安装，支持持久化认领域名与 TCP/HTTPS 隧道'
         : '未安装 playitd（可在外网与隧道一键下载）';
+    final ngrokSummary = _ngrokInstalled
+        ? 'ngrok 已安装，支持免费静态域名（*.ngrok-free.app）固定公网地址'
+        : '未安装 ngrok（可在外网与隧道一键下载）';
 
     final channelReady = _enabled && (tsReachable || _pubBases.isNotEmpty);
     final channelPillLabel = !_enabled
@@ -336,6 +341,13 @@ class _ExposureSharePageState extends State<ExposureSharePage> {
                   subtitle: playitSummary,
                   icon: Icons.public_rounded,
                   badge: _playitInstalled ? '就绪' : '可选',
+                  onTap: _doRefresh,
+                ),
+                PrismMenuAction(
+                  label: 'ngrok 固定隧道',
+                  subtitle: ngrokSummary,
+                  icon: Icons.lan_outlined,
+                  badge: _ngrokInstalled ? '就绪' : '可选',
                   onTap: _doRefresh,
                 ),
                 PrismMenuAction(

@@ -175,8 +175,17 @@ class _FakeConsoleBackend extends ConsoleBackend {
           'installed': true,
           'version': '2025.2.1',
           'binary': r'D:\agent_mcp_next\bin\cloudflared.exe',
+          'ngrok': {
+            'installed': true,
+            'version': '3.19.0',
+            'binary': r'D:\agent_mcp_next\bin\ngrok.exe',
+            'local_managed': true,
+            'download_url':
+                'https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-windows-amd64.zip',
+            'install': const <String, dynamic>{},
+          },
           'tunnels': {
-            'prof-main': {'running': true},
+            'prof-main': {'running': true, 'mode': 'token'},
           },
         },
         'exposures': {
@@ -2655,6 +2664,93 @@ void main() {
     expect(capturedOpenArgs!['allow_upload'], isTrue);
     expect(capturedOpenArgs!['max_uploads'], equals(1));
     expect(capturedOpenArgs!['overwrite_upload'], isTrue);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets(
+      'ProfileEditDialog supports ngrok static domain tunnel mode and preserves authtoken & domain',
+      (tester) async {
+    tester.view.physicalSize = const Size(1280, 900);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+
+    final backend = _FakeConsoleBackend();
+    Map<String, dynamic>? savedProfile;
+
+    await tester.pumpWidget(
+      MaterialApp(
+        theme: buildPrismTheme(PrismPalette.light),
+        home: Scaffold(
+          body: Builder(
+            builder: (ctx) => Center(
+              child: PrismButton(
+                label: '打开编辑入口',
+                onPressed: () async {
+                  savedProfile = await showDialog<Map<String, dynamic>>(
+                    context: ctx,
+                    builder: (_) => ProfileEditDialog(
+                      backend: backend,
+                      existing: null,
+                      serverPort: 8778,
+                      ipOptions: const [],
+                      boundHosts: const ['127.0.0.1'],
+                    ),
+                  );
+                },
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+    await tester.pump(const Duration(milliseconds: 200));
+
+    await tester.tap(find.text('打开编辑入口'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    // Switch tunnel mode to 'ngrok 固定'
+    expect(find.text('ngrok 固定'), findsOneWidget);
+    await tester.tap(find.text('ngrok 固定'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(find.text('Authtoken'), findsOneWidget);
+    expect(find.text('固定域名'), findsOneWidget);
+    expect(find.text('领取免费固定域名'), findsOneWidget);
+
+    await tester.enterText(
+      find.widgetWithText(
+        TextField,
+        '粘贴 ngrok Authtoken（留空则沿用本机 ngrok.yml）',
+      ),
+      '2abc_ngrok_secret_token',
+    );
+    await tester.enterText(
+      find.widgetWithText(
+        TextField,
+        '如 my-agent.ngrok-free.app（留空则随机分配）',
+      ),
+      'my-fixed-agent.ngrok-free.app',
+    );
+    await tester.pump(const Duration(milliseconds: 150));
+
+    await tester.tap(find.text('确定保存'));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    expect(savedProfile, isNotNull);
+    expect(savedProfile!['tunnel_mode'], equals('ngrok'));
+    expect(savedProfile!['ngrok_authtoken'], equals('2abc_ngrok_secret_token'));
+    expect(
+      savedProfile!['ngrok_domain'],
+      equals('my-fixed-agent.ngrok-free.app'),
+    );
+    expect(
+      savedProfile!['base_url'],
+      equals('https://my-fixed-agent.ngrok-free.app'),
+    );
     expect(tester.takeException(), isNull);
   });
 }

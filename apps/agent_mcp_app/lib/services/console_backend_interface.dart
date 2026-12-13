@@ -334,6 +334,19 @@ abstract class ConsoleBackend {
   }) async =>
       const {'ok': false, 'error': 'Unsupported'};
 
+  Future<Map<String, dynamic>> installNgrok({
+    bool force = false,
+    bool resume = false,
+  }) async =>
+      const {'ok': false, 'error': 'Unsupported'};
+  Future<Map<String, dynamic>> pauseNgrok() async =>
+      const {'ok': false, 'error': 'Unsupported'};
+  Future<Map<String, dynamic>> cancelNgrok() async =>
+      const {'ok': false, 'error': 'Unsupported'};
+  Future<Map<String, dynamic>> uninstallNgrok() async =>
+      const {'ok': false, 'error': 'Unsupported'};
+  Future<Map<String, dynamic>?> pickAndImportNgrok() async => null;
+
   Future<List<Map<String, dynamic>>> listSubMcps();
   Future<Map<String, dynamic>> upsertSubMcp(
     Map<String, dynamic> entry, {

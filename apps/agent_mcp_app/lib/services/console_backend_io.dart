@@ -597,6 +597,7 @@ class _IoConsoleBackend extends ConsoleBackend {
               if (PrivilegedExecutor.instance.isActive) {
                 unawaited(warmCloudflaredVersionAsync());
                 unawaited(warmPlayitVersionAsync());
+                unawaited(warmNgrokVersionAsync());
               }
               await _syncAndroidForegroundService();
               _refreshSignal.value++;
@@ -622,6 +623,7 @@ class _IoConsoleBackend extends ConsoleBackend {
       }
       unawaited(warmCloudflaredVersionAsync());
       unawaited(warmPlayitVersionAsync());
+      unawaited(warmNgrokVersionAsync());
     }
     if (saved['auto_start'] != false) {
       try {
@@ -1419,6 +1421,87 @@ class _IoConsoleBackend extends ConsoleBackend {
       localPort: port,
       profile: prof,
       allowAutoCreate: autoCreate,
+    );
+  }
+
+  @override
+  Future<Map<String, dynamic>> installNgrok({
+    bool force = false,
+    bool resume = false,
+  }) async {
+    if (isRemoteNodeActive) {
+      return _guardRemote(
+        (c) => c.installNgrok(force: force, resume: resume),
+      );
+    }
+    return _engineRpc<Map<String, dynamic>>(
+      'tunnels.ngrok.install',
+      {'force': force, 'resume': resume},
+      () => NgrokManager.instance.startNgrokDownload(
+        forceUpdate: force,
+        resume: resume,
+      ),
+    );
+  }
+
+  @override
+  Future<Map<String, dynamic>> pauseNgrok() async {
+    if (isRemoteNodeActive) {
+      return _guardRemote((c) => c.pauseNgrok());
+    }
+    return _engineRpc<Map<String, dynamic>>(
+      'tunnels.ngrok.pause',
+      const {},
+      () => NgrokManager.instance.pauseDownload(),
+    );
+  }
+
+  @override
+  Future<Map<String, dynamic>> cancelNgrok() async {
+    if (isRemoteNodeActive) {
+      return _guardRemote((c) => c.cancelNgrok());
+    }
+    return _engineRpc<Map<String, dynamic>>(
+      'tunnels.ngrok.cancel',
+      const {},
+      () => NgrokManager.instance.cancelDownload(),
+    );
+  }
+
+  @override
+  Future<Map<String, dynamic>> uninstallNgrok() async {
+    if (isRemoteNodeActive) {
+      return _guardRemote((c) => c.uninstallNgrok());
+    }
+    return _engineRpc<Map<String, dynamic>>(
+      'tunnels.ngrok.uninstall',
+      const {},
+      () => NgrokManager.instance.uninstallNgrok(),
+    );
+  }
+
+  @override
+  Future<Map<String, dynamic>?> pickAndImportNgrok() async {
+    String? path;
+    if (Platform.isWindows) {
+      path = await _pickFileWindowsPowerShell(
+        title: '选择官方下载的 ngrok 可执行文件或压缩包',
+      );
+    }
+    if (path == null || path.isEmpty) return null;
+    final f = File(path);
+    if (!f.existsSync()) return null;
+    final bytes = await f.readAsBytes();
+    final fileName = p.basename(path);
+    if (isRemoteNodeActive) {
+      return _guardRemote(
+        (c) => c.importNgrokBytes(fileName, bytes),
+      );
+    }
+    return _engineRpc<Map<String, dynamic>>(
+      'tunnels.ngrok.import',
+      {'name': fileName, 'bytes': bytes},
+      () => NgrokManager.instance.importNgrokBytes(fileName, bytes),
     );
   }
 

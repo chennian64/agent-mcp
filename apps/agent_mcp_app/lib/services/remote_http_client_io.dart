@@ -455,6 +455,40 @@ class RemoteHttpNodeClient {
         },
       );
 
+  Future<Map<String, dynamic>> installNgrok({
+    bool force = false,
+    bool resume = false,
+  }) =>
+      _requestJson(
+        'POST',
+        '/ngrok/install',
+        jsonBody: {'force': force, 'resume': resume},
+      );
+
+  Future<Map<String, dynamic>> pauseNgrok() =>
+      _requestJson('POST', '/ngrok/pause');
+
+  Future<Map<String, dynamic>> cancelNgrok() =>
+      _requestJson('POST', '/ngrok/cancel');
+
+  Future<Map<String, dynamic>> uninstallNgrok() =>
+      _requestJson('POST', '/ngrok/uninstall');
+
+  Future<Map<String, dynamic>> importNgrokBytes(
+    String filename,
+    Uint8List bytes,
+  ) =>
+      _requestJson(
+        'POST',
+        '/ngrok/import',
+        query: {'filename': filename},
+        rawBytes: bytes,
+        extraHeaders: {
+          'content-type': 'application/octet-stream',
+          'x-filename': Uri.encodeComponent(filename),
+        },
+      );
+
   Future<List<Map<String, dynamic>>> listSubMcps() async {
     final d = await _requestJson('GET', '/sub-mcps');
     final raw = d['servers'];

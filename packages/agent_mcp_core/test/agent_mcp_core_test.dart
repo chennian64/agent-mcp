@@ -2549,4 +2549,119 @@ void main() {
     final localToolIcons = buildMcpServerIcons(baseUrl: 'http://127.0.0.1:8778', compact: true);
     expect(localToolIcons, isEmpty);
   });
+
+  test('ngrok tunnel: token/domain normalization, CLI args, JSON log parsing, and static domain profile URL resolution', () {
+    expect(
+      sanitizeNgrokAuthtoken('ngrok config add-authtoken 2abcXYZ_token123'),
+      equals('2abcXYZ_token123'),
+    );
+    expect(
+      sanitizeNgrokAuthtoken('  "2abcXYZ_token123"  '),
+      equals('2abcXYZ_token123'),
+    );
+
+    expect(
+      normalizeNgrokDomain('https://my-agent.ngrok-free.app/mcp'),
+      equals('my-agent.ngrok-free.app'),
+    );
+    expect(
+      normalizeNgrokDomain('My-Agent.NGROK-FREE.DEV'),
+      equals('my-agent.ngrok-free.dev'),
+    );
+
+    final modernArgs = buildNgrokHttpArgs(
+      localPort: 8778,
+      domain: 'https://my-agent.ngrok-free.app/mcp',
+      configPath: '/tmp/ngrok_default.yml',
+    );
+    expect(
+      modernArgs,
+      equals([
+        'http',
+        'http://127.0.0.1:8778',
+        '--log',
+        'stdout',
+        '--log-format',
+        'json',
+        '--config',
+        '/tmp/ngrok_default.yml',
+        '--url=https://my-agent.ngrok-free.app',
+      ]),
+    );
+
+    final legacyArgs = buildNgrokHttpArgs(
+      localPort: 8778,
+      domain: 'my-agent.ngrok-free.app',
+      useLegacyDomainFlag: true,
+    );
+    expect(legacyArgs, contains('--domain=my-agent.ngrok-free.app'));
+
+    final started = parseNgrokLogLine(
+      '{"t":"2026-12-13T01:39:00Z","lvl":"info","msg":"started tunnel","obj":"tunnels","name":"command_line","addr":"http://127.0.0.1:8778","url":"https://my-agent.ngrok-free.app"}',
+    );
+    expect(started.liveUrl, equals('https://my-agent.ngrok-free.app'));
+    expect(started.error, isNull);
+
+    final authErr = parseNgrokLogLine(
+      '{"lvl":"eror","msg":"failed to start tunnel","err":"ERR_NGROK_4018: authentication failed: usage of ngrok requires a verified account"}',
+    );
+    expect(authErr.error, contains('Authtoken'));
+
+    final unknownFlag = parseNgrokLogLine('ERROR: unknown flag: --url');
+    expect(unknownFlag.unknownUrlFlag, isTrue);
+
+    final norm = normalizeProfile({
+      'id': 'p-ngrok',
+      'name': 'ngrok 固定入口',
+      'tunnel_mode': 'ngrok',
+      'ngrok_authtoken': '2abc_test_token',
+      'ngrok_domain': 'my-agent.ngrok-free.app',
+    });
+    expect(norm['tunnel_mode'], equals('ngrok'));
+    expect(norm['ngrok_authtoken'], equals('2abc_test_token'));
+    expect(norm['ngrok_domain'], equals('my-agent.ngrok-free.app'));
+    expect(norm['base_url'], equals('https://my-agent.ngrok-free.app'));
+
+    final urlsStatic = resolveProfileBaseUrls(norm, port: 8778);
+    expect(urlsStatic, equals(['https://my-agent.ngrok-free.app']));
+
+    final urlsLive = resolveProfileBaseUrls(
+      norm,
+      port: 8778,
+      liveQuickUrl: 'https://live-override.ngrok-free.app/',
+    );
+    expect(urlsLive, equals(['https://live-override.ngrok-free.app']));
+  });
+
+  test('binaryFileExists handles regular files, directories, and WindowsApps MSIX aliases', () async {
+    final tmpDir = Directory.systemTemp.createTempSync('agent_mcp_bin_exists_');
+    try {
+      final regFile = File(p.join(tmpDir.path, 'tool.exe'))
+        ..writeAsStringSync('bin');
+      final missingFile = File(p.join(tmpDir.path, 'missing.exe'));
+      final subDir = Directory(p.join(tmpDir.path, 'subdir'))..createSync();
+
+      expect(binaryFileExists(regFile), isTrue);
+      expect(binaryFileExists(missingFile), isFalse);
+      expect(binaryFileExists(File(subDir.path)), isFalse);
+
+      if (Platform.isWindows) {
+        final localAppData = Platform.environment['LOCALAPPDATA'] ?? '';
+        if (localAppData.isNotEmpty) {
+          final winAppsNgrok = File(
+            p.join(localAppData, 'Microsoft', 'WindowsApps', 'ngrok.exe'),
+          );
+          if (Link(winAppsNgrok.path).existsSync()) {
+            expect(binaryFileExists(winAppsNgrok), isTrue);
+            final found = findNgrok();
+            expect(found, isNotNull);
+            final ver = await warmNgrokVersionAsync(winAppsNgrok);
+            expect(ver, isNotEmpty);
+          }
+        }
+      }
+    } finally {
+      tmpDir.deleteSync(recursive: true);
+    }
+  });
 }

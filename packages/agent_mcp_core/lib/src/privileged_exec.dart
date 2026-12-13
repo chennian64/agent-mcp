@@ -793,6 +793,26 @@ Future<void> stageAndroidTextFile(
   }
 }
 
+/// Returns true when [file] points to an existing executable file, including
+/// Windows Store / MSIX App Execution Aliases (`IO_REPARSE_TAG_APPEXECLINK`
+/// under `%LOCALAPPDATA%\Microsoft\WindowsApps`), for which Dart's
+/// `File.existsSync()` returns `false`.
+bool binaryFileExists(File file) {
+  if (file.existsSync()) return true;
+  if (!Platform.isWindows) return false;
+  if (Directory(file.path).existsSync()) return false;
+  final link = Link(file.path);
+  if (!link.existsSync()) return false;
+  try {
+    // Broken symbolic links still return their target string here; Windows App
+    // Execution Aliases are non-symlink reparse points and throw instead.
+    link.targetSync();
+    return false;
+  } on FileSystemException {
+    return true;
+  }
+}
+
 /// Runs a short-lived probe (such as `--version`) on a native binary,
 /// transparently staging via Shizuku/Root on Android when active.
 Future<String?> runBinaryVersionProbe(
@@ -800,7 +820,7 @@ Future<String?> runBinaryVersionProbe(
   List<String> args, {
   Duration timeout = const Duration(seconds: 4),
 }) async {
-  if (!binary.existsSync()) return null;
+  if (!binaryFileExists(binary)) return null;
   if (!Platform.isAndroid || isAndroidDirectExecutablePath(binary.path)) {
     final res = await Process.run(
       binary.path,

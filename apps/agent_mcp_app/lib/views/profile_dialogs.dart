@@ -37,6 +37,8 @@ class _ProfileEditDialogState extends State<ProfileEditDialog> {
   final _tunTokenCtrl = TextEditingController();
   final _playitCustomClaimCtrl = TextEditingController();
   final _playitHostCtrl = TextEditingController();
+  final _ngrokTokenCtrl = TextEditingController();
+  final _ngrokDomainCtrl = TextEditingController();
   final _cidCtrl = TextEditingController();
   final _csecCtrl = TextEditingController();
   final _apiKeyCtrl = TextEditingController();
@@ -102,6 +104,8 @@ class _ProfileEditDialogState extends State<ProfileEditDialog> {
               ? 'custom'
               : 'random';
       _playitHostCtrl.text = (e['playit_hostname'] ?? '').toString();
+      _ngrokTokenCtrl.text = (e['ngrok_authtoken'] ?? '').toString();
+      _ngrokDomainCtrl.text = (e['ngrok_domain'] ?? '').toString();
       _baseCtrl.text = (e['base_url'] ?? '').toString();
 
       final savedDirect = ((e['direct_ips'] as List?) ?? const [])
@@ -188,6 +192,8 @@ class _ProfileEditDialogState extends State<ProfileEditDialog> {
     _tunTokenCtrl.dispose();
     _playitCustomClaimCtrl.dispose();
     _playitHostCtrl.dispose();
+    _ngrokTokenCtrl.dispose();
+    _ngrokDomainCtrl.dispose();
     _cidCtrl.dispose();
     _csecCtrl.dispose();
     _apiKeyCtrl.dispose();
@@ -270,6 +276,11 @@ class _ProfileEditDialogState extends State<ProfileEditDialog> {
         primaryBase = normalizeUiDirectBaseUrl(_playitHostCtrl.text.trim());
         if (primaryBase.isNotEmpty) resolvedBases.add(primaryBase);
       }
+    } else if (_tunnelMode == 'ngrok') {
+      if (_ngrokDomainCtrl.text.trim().isNotEmpty) {
+        primaryBase = normalizeUiDirectBaseUrl(_ngrokDomainCtrl.text.trim());
+        if (primaryBase.isNotEmpty) resolvedBases.add(primaryBase);
+      }
     } else if (_tunnelMode == 'none') {
       for (final ip in orderedIps) {
         final u = 'http://$ip:${widget.serverPort}';
@@ -298,6 +309,8 @@ class _ProfileEditDialogState extends State<ProfileEditDialog> {
       'playit_hostname': _playitHostCtrl.text.trim(),
       if (widget.existing?['playit_secret_path'] != null)
         'playit_secret_path': widget.existing!['playit_secret_path'],
+      'ngrok_authtoken': _ngrokTokenCtrl.text.trim(),
+      'ngrok_domain': _ngrokDomainCtrl.text.trim(),
       'base_url': primaryBase,
       'base_urls': resolvedBases,
       'direct_ips': orderedIps,
@@ -408,6 +421,7 @@ class _ProfileEditDialogState extends State<ProfileEditDialog> {
                               ('quick', 'Quick 临时'),
                               ('token', 'CF 固定'),
                               ('playit', 'Playit 持久'),
+                              ('ngrok', 'ngrok 固定'),
                             ],
                             onChanged: (v) => setState(() => _tunnelMode = v),
                           ),
@@ -743,6 +757,94 @@ class _ProfileEditDialogState extends State<ProfileEditDialog> {
                                   transportSuffix:
                                       _transport == 'sse' ? '/sse' : '/mcp',
                                 ),
+                        ),
+                      ),
+                      PrismCollapsible(
+                        expanded: _tunnelMode == 'ngrok',
+                        builder: (_) => Padding(
+                          padding: const EdgeInsets.only(bottom: 12),
+                          child: Container(
+                            width: double.infinity,
+                            padding: const EdgeInsets.fromLTRB(13, 12, 13, 10),
+                            decoration: ShapeDecoration(
+                              color: c.recessed,
+                              shape: prismSuperellipse(
+                                18,
+                                side: BorderSide(
+                                  color: c.hairline.withValues(alpha: 0.65),
+                                ),
+                              ),
+                            ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.start,
+                              children: [
+                                _ModalGridRow(
+                                  label: 'Authtoken',
+                                  child: PrismPasswordField(
+                                    controller: _ngrokTokenCtrl,
+                                    hintText:
+                                        '粘贴 ngrok Authtoken（留空则沿用本机 ngrok.yml）',
+                                  ),
+                                ),
+                                _ModalGridRow(
+                                  label: '固定域名',
+                                  child: TextField(
+                                    controller: _ngrokDomainCtrl,
+                                    style:
+                                        monoStyle(c, size: 12.5, color: c.ink),
+                                    decoration: const InputDecoration(
+                                      hintText:
+                                          '如 my-agent.ngrok-free.app（留空则随机分配）',
+                                    ),
+                                  ),
+                                ),
+                                Text(
+                                  '填入 ngrok 免费静态域名（*.ngrok-free.app）或自定义域名后，每次重启公网 HTTPS 地址保持不变；亦支持直接粘贴完整 ngrok config add-authtoken 命令。',
+                                  style: sansStyle(
+                                    c,
+                                    size: 11.5,
+                                    color: c.muted,
+                                    height: 1.45,
+                                  ),
+                                ),
+                                if (widget.backend != null) ...[
+                                  const SizedBox(height: 8),
+                                  Wrap(
+                                    spacing: 8,
+                                    runSpacing: 6,
+                                    children: [
+                                      PrismButton(
+                                        label: '获取 Authtoken',
+                                        compact: true,
+                                        variant: PrismBtnVariant.ghost,
+                                        leading: const Icon(
+                                          Icons.vpn_key_outlined,
+                                          size: 15,
+                                        ),
+                                        onPressed: () =>
+                                            widget.backend!.openExternalUrl(
+                                          'https://dashboard.ngrok.com/get-started/your-authtoken',
+                                        ),
+                                      ),
+                                      PrismButton(
+                                        label: '领取免费固定域名',
+                                        compact: true,
+                                        variant: PrismBtnVariant.ghost,
+                                        leading: const Icon(
+                                          Icons.open_in_new_rounded,
+                                          size: 15,
+                                        ),
+                                        onPressed: () =>
+                                            widget.backend!.openExternalUrl(
+                                          'https://dashboard.ngrok.com/domains',
+                                        ),
+                                      ),
+                                    ],
+                                  ),
+                                ],
+                              ],
+                            ),
+                          ),
                         ),
                       ),
                       PrismCollapsible(

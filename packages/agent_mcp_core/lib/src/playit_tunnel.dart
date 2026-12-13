@@ -47,7 +47,7 @@ File? findPlayitd() {
     final nativeDir = PrivilegedExecutor.instance.appNativeLibDir.trim();
     if (nativeDir.isNotEmpty) {
       final bundled = File(p.join(nativeDir, 'libplayitd.so'));
-      if (bundled.existsSync()) return bundled;
+      if (binaryFileExists(bundled)) return bundled;
     }
   }
   final exeNames = Platform.isWindows
@@ -56,7 +56,7 @@ File? findPlayitd() {
 
   for (final exe in exeNames) {
     final localBin = File(p.join(StoragePaths.instance.binDir.path, exe));
-    if (localBin.existsSync()) return localBin;
+    if (binaryFileExists(localBin)) return localBin;
   }
 
   final pathEnv = Platform.environment['PATH'] ?? '';
@@ -66,7 +66,7 @@ File? findPlayitd() {
     if (d.isEmpty) continue;
     for (final exe in exeNames) {
       final candidate = File(p.join(d, exe));
-      if (candidate.existsSync()) return candidate;
+      if (binaryFileExists(candidate)) return candidate;
     }
   }
 
@@ -81,7 +81,7 @@ File? findPlayitd() {
     ];
     for (final sp in stdPaths) {
       final f = File(sp);
-      if (f.existsSync()) return f;
+      if (binaryFileExists(f)) return f;
     }
   } else {
     for (final sp in const [
@@ -91,7 +91,7 @@ File? findPlayitd() {
       '/opt/homebrew/bin/playitd',
     ]) {
       final f = File(sp);
-      if (f.existsSync()) return f;
+      if (binaryFileExists(f)) return f;
     }
   }
   return null;
@@ -103,7 +103,7 @@ bool _probingPlayitVer = false;
 
 Future<String> warmPlayitVersionAsync([File? binary]) async {
   final bin = binary ?? findPlayitd();
-  if (bin == null || !bin.existsSync()) return '';
+  if (bin == null || !binaryFileExists(bin)) return '';
   if (_cachedPlayitPath == bin.path && _cachedPlayitVer.isNotEmpty) {
     return _cachedPlayitVer;
   }
@@ -131,7 +131,7 @@ Future<String> warmPlayitVersionAsync([File? binary]) async {
 }
 
 String getPlayitVersion(File? binary) {
-  if (binary == null || !binary.existsSync()) return '';
+  if (binary == null || !binaryFileExists(binary)) return '';
   if (_cachedPlayitPath == binary.path && _cachedPlayitVer.isNotEmpty) {
     return _cachedPlayitVer;
   }

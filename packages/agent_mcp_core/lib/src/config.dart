@@ -609,6 +609,17 @@ List<String> resolveProfileBaseUrls(
     final b = normalizeDirectBaseUrl((prof['base_url'] ?? '').toString());
     return b.isNotEmpty ? <String>[b] : const <String>[];
   }
+  if (tmode == 'ngrok') {
+    final live = (liveQuickUrl ?? '').trim().replaceAll(RegExp(r'/+$'), '');
+    if (live.isNotEmpty) return <String>[live];
+    final ngrokDomain = (prof['ngrok_domain'] ?? '').toString().trim();
+    if (ngrokDomain.isNotEmpty) {
+      final norm = normalizeDirectBaseUrl(ngrokDomain);
+      if (norm.isNotEmpty) return <String>[norm];
+    }
+    final b = normalizeDirectBaseUrl((prof['base_url'] ?? '').toString());
+    return b.isNotEmpty ? <String>[b] : const <String>[];
+  }
   if (tmode == 'token') {
     final b = normalizeDirectBaseUrl((prof['base_url'] ?? '').toString());
     return b.isNotEmpty ? <String>[b] : const <String>[];
@@ -786,7 +797,8 @@ Map<String, dynamic> normalizeProfile(
   if (tunnelMode != 'none' &&
       tunnelMode != 'token' &&
       tunnelMode != 'quick' &&
-      tunnelMode != 'playit') {
+      tunnelMode != 'playit' &&
+      tunnelMode != 'ngrok') {
     tunnelMode = 'none';
   }
 
@@ -842,6 +854,16 @@ Map<String, dynamic> normalizeProfile(
       if (primaryBaseUrl.isNotEmpty) baseUrls.add(primaryBaseUrl);
     } else {
       primaryBaseUrl = rawBaseUrl.isEmpty ? '' : normalizeDirectBaseUrl(rawBaseUrl);
+      if (primaryBaseUrl.isNotEmpty) baseUrls.add(primaryBaseUrl);
+    }
+  } else if (tunnelMode == 'ngrok') {
+    final nDomain = (raw['ngrok_domain'] ?? '').toString().trim();
+    if (nDomain.isNotEmpty) {
+      primaryBaseUrl = normalizeDirectBaseUrl(nDomain);
+      if (primaryBaseUrl.isNotEmpty) baseUrls.add(primaryBaseUrl);
+    } else {
+      primaryBaseUrl =
+          rawBaseUrl.isEmpty ? '' : normalizeDirectBaseUrl(rawBaseUrl);
       if (primaryBaseUrl.isNotEmpty) baseUrls.add(primaryBaseUrl);
     }
   } else if (tunnelMode == 'token') {
@@ -915,6 +937,8 @@ Map<String, dynamic> normalizeProfile(
         : 'random',
     'playit_hostname': _nonEmptyOrNull(raw['playit_hostname']),
     'playit_secret_path': _nonEmptyOrNull(raw['playit_secret_path']),
+    'ngrok_authtoken': _nonEmptyOrNull(raw['ngrok_authtoken']),
+    'ngrok_domain': _nonEmptyOrNull(raw['ngrok_domain']),
     'inherit_permissions': raw['inherit_permissions'] == null
         ? true
         : raw['inherit_permissions'] == true,
@@ -983,6 +1007,8 @@ List<Map<String, dynamic>> ensureProfilesInConfig(Map<String, dynamic> data) {
           'base_url': bases[idx],
           'tunnel_mode': defaultPrimaryTunnelMode,
           'tunnel_token': idx == 0 ? data['tunnel_token'] : null,
+          'ngrok_authtoken': idx == 0 ? data['ngrok_authtoken'] : null,
+          'ngrok_domain': idx == 0 ? data['ngrok_domain'] : null,
           'tunnel_auto_start': data['tunnel_auto_start'] == null
               ? true
               : data['tunnel_auto_start'] == true,

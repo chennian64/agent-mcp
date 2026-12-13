@@ -15,6 +15,7 @@ import 'dashboard_api.dart';
 import 'exposure_tools.dart';
 import 'file_tools.dart';
 import 'logging_utils.dart';
+import 'ngrok_tunnel.dart';
 import 'privileged_exec.dart';
 import 'process_tools.dart';
 import 'sub_mcp.dart';
@@ -1627,7 +1628,10 @@ class _LiveRoutingState {
         if (k.isNotEmpty) keyMap[k] = p;
       }
       final tmode = (p['tunnel_mode'] ?? 'none').toString().toLowerCase();
-      if ((tmode == 'quick' || tmode == 'token' || tmode == 'playit') &&
+      if ((tmode == 'quick' ||
+              tmode == 'token' ||
+              tmode == 'playit' ||
+              tmode == 'ngrok') &&
           !activeTunnelIds.contains(pid)) {
         continue;
       }
@@ -2246,6 +2250,23 @@ Future<void> _serviceIsolateMain(Map<String, dynamic> init) async {
       case 'tunnels.cloudflared.import':
         final raw = (args['bytes'] as List?) ?? const [];
         return TunnelManager.instance.importCloudflaredBytes(
+          (args['name'] ?? '').toString(),
+          raw is Uint8List ? raw : Uint8List.fromList(raw.cast<int>()),
+        );
+      case 'tunnels.ngrok.install':
+        return NgrokManager.instance.startNgrokDownload(
+          forceUpdate: args['force'] == true,
+          resume: args['resume'] == true,
+        );
+      case 'tunnels.ngrok.pause':
+        return NgrokManager.instance.pauseDownload();
+      case 'tunnels.ngrok.cancel':
+        return NgrokManager.instance.cancelDownload();
+      case 'tunnels.ngrok.uninstall':
+        return NgrokManager.instance.uninstallNgrok();
+      case 'tunnels.ngrok.import':
+        final raw = (args['bytes'] as List?) ?? const [];
+        return NgrokManager.instance.importNgrokBytes(
           (args['name'] ?? '').toString(),
           raw is Uint8List ? raw : Uint8List.fromList(raw.cast<int>()),
         );
