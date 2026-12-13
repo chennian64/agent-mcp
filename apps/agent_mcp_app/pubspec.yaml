@@ -1,7 +1,7 @@
 name: agent_mcp_app
 description: Concentric Liquid Prism Desktop, Mobile & Web Console for Agent MCP
 publish_to: none
-version: 3.5.9+3509
+version: 3.5.12+3512
 
 resolution: workspace
 

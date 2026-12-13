@@ -3,7 +3,7 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 
-const String agentMcpVersion = '3.5.9';
+const String agentMcpVersion = '3.5.12';
 
 const String appIconSvg =
     '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">'
@@ -53,39 +53,58 @@ const String appIconPng48DataUri = 'data:image/png;base64,$appIconPng48Base64';
 const String appIconPngDataUri = 'data:image/png;base64,$appIconPng64Base64';
 const String appIconPng128DataUri = 'data:image/png;base64,$appIconPng128Base64';
 
-/// Builds the full MCP-spec-compliant `icons` array (`2025-11-25` SEP-973 & `2026-07-28`).
+/// Builds the MCP-spec-compliant `icons` array (`2025-11-25` SEP-973 & `2026-07-28`).
 ///
-/// Self-contained `data:image/png;base64,...` URIs ALWAYS lead (`icons[0..]`) ahead of any external URL
-/// so strict browser CSP policies (`img-src 'self' data:` on `gemini.google.com` / `claude.ai`) never block
-/// `icons[0]`, while `appIconSvg` carries explicit `width="64" height="64"` for SVG-preferring hosts.
+/// When served over a public `https://` origin, same-origin HTTPS PNG URLs lead
+/// (`128x128` -> `192x192` -> `64x64` -> `svg`) to stay compact (<1KB) and compatible
+/// with Web clients / image proxies (Gemini Web, ChatGPT, PostHog/tg-mcp convention).
+/// On `localhost`/stdio without an HTTPS origin, falls back to a single compact
+/// `data:image/png;base64,...` + `data:image/svg+xml` pair.
 List<Map<String, dynamic>> buildMcpServerIcons({
   String? baseUrl,
   bool compact = false,
 }) {
+  final cleanBase = (baseUrl ?? '').trim().replaceAll(RegExp(r'/+$'), '');
+  final hasHttpsBase = cleanBase.toLowerCase().startsWith('https://');
+
   if (compact) {
-    return <Map<String, dynamic>>[
-      if (appIconPng48Base64.isNotEmpty)
+    if (hasHttpsBase) {
+      return <Map<String, dynamic>>[
         {
-          'src': appIconPng48DataUri,
+          'src': '$cleanBase/icon-48.png',
           'mimeType': 'image/png',
           'sizes': const ['48x48'],
-        }
-      else if (appIconPng64Base64.isNotEmpty)
-        {
-          'src': appIconPngDataUri,
-          'mimeType': 'image/png',
-          'sizes': const ['64x64'],
         },
+      ];
+    }
+    return const <Map<String, dynamic>>[];
+  }
+
+  if (hasHttpsBase) {
+    return <Map<String, dynamic>>[
       {
-        'src': appIconDataUri,
+        'src': '$cleanBase/icon-128.png',
+        'mimeType': 'image/png',
+        'sizes': const ['128x128'],
+      },
+      {
+        'src': '$cleanBase/icon-192.png',
+        'mimeType': 'image/png',
+        'sizes': const ['192x192'],
+      },
+      {
+        'src': '$cleanBase/icon.png',
+        'mimeType': 'image/png',
+        'sizes': const ['64x64'],
+      },
+      {
+        'src': '$cleanBase/icon.svg',
         'mimeType': 'image/svg+xml',
         'sizes': const ['64x64', 'any'],
       },
     ];
   }
 
-  final cleanBase = (baseUrl ?? '').trim().replaceAll(RegExp(r'/+$'), '');
-  final hasHttpsBase = cleanBase.toLowerCase().startsWith('https://');
   return <Map<String, dynamic>>[
     if (appIconPng64Base64.isNotEmpty)
       {
@@ -93,43 +112,11 @@ List<Map<String, dynamic>> buildMcpServerIcons({
         'mimeType': 'image/png',
         'sizes': const ['64x64'],
       },
-    if (appIconPng128Base64.isNotEmpty)
-      {
-        'src': appIconPng128DataUri,
-        'mimeType': 'image/png',
-        'sizes': const ['128x128'],
-      },
-    if (appIconPng48Base64.isNotEmpty)
-      {
-        'src': appIconPng48DataUri,
-        'mimeType': 'image/png',
-        'sizes': const ['48x48'],
-      },
-    if (appIconPng64Base64.isNotEmpty) ...[
-      {
-        'src': appIconPngDataUri,
-        'mimeType': 'image/png',
-        'sizes': const ['64x64'],
-        'theme': 'dark',
-      },
-      {
-        'src': appIconPngDataUri,
-        'mimeType': 'image/png',
-        'sizes': const ['64x64'],
-        'theme': 'light',
-      },
-    ],
     {
       'src': appIconDataUri,
       'mimeType': 'image/svg+xml',
       'sizes': const ['64x64', 'any'],
     },
-    if (hasHttpsBase)
-      {
-        'src': '$cleanBase/icon-192.png',
-        'mimeType': 'image/png',
-        'sizes': const ['192x192'],
-      },
   ];
 }
 

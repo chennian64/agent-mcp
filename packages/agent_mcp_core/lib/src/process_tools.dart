@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'dart:ffi' as ffi;
 import 'dart:io';
 import 'dart:math';
+import 'dart:typed_data';
 
 import 'package:ffi/ffi.dart';
 
@@ -71,8 +72,11 @@ class Win32ProcessJobGuard {
       const structSize = 144;
       final buf = calloc<ffi.Uint8>(structSize);
       try {
+        // Pure JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (0x2000) without BREAKAWAY_OK
+        // so spawned child/grandchild trees (e.g. cmd.exe -> python.exe) cannot
+        // escape the Job Object and survive as orphan processes on crash/restart.
         final flagsPtr = ffi.Pointer<ffi.Uint32>.fromAddress(buf.address + 16);
-        flagsPtr.value = 0x00002800;
+        flagsPtr.value = 0x00002000;
         final ok = setInfo(hJob, 9, buf, structSize);
         if (ok != 0) {
           _jobHandle = hJob;
@@ -109,12 +113,19 @@ class ManagedProcess {
 
   bool get isRunning => exitCodeValue == null;
 
+  static const int maxLineChars = 4096;
+
   void appendChunk(String decodedText) {
     final split = decodedText.replaceAll('\r\n', '\n').split('\n');
     for (var i = 0; i < split.length; i++) {
-      if (i == split.length - 1 && split[i].isEmpty) continue;
+      var line = split[i];
+      if (i == split.length - 1 && line.isEmpty) continue;
+      if (line.length > maxLineChars) {
+        line =
+            '${line.substring(0, maxLineChars)}... [line truncated, ${line.length} chars]';
+      }
       if (lines.length >= 5000) lines.removeFirst();
-      lines.addLast(split[i]);
+      lines.addLast(line);
     }
   }
 }
@@ -241,8 +252,30 @@ class ProcessManager {
     );
     _procs[id] = mp;
 
-    void onBytes(List<int> chunk) {
+    // Coalesce high-frequency stdout/stderr pipe chunks (e.g. uvicorn logs)
+    // into 50ms batches so decodeBytesSmart + line splitting never starves the
+    // main Isolate event loop or Flutter UI frames.
+    final pendingBytes = BytesBuilder(copy: false);
+    Timer? flushTimer;
+    void flushPendingBytes() {
+      flushTimer?.cancel();
+      flushTimer = null;
+      if (pendingBytes.isEmpty) return;
+      final chunk = pendingBytes.takeBytes();
       mp.appendChunk(decodeBytesSmart(chunk));
+    }
+
+    void onBytes(List<int> chunk) {
+      if (chunk.isEmpty) return;
+      pendingBytes.add(chunk);
+      if (pendingBytes.length >= 65536) {
+        flushPendingBytes();
+      } else {
+        flushTimer ??= Timer(
+          const Duration(milliseconds: 50),
+          flushPendingBytes,
+        );
+      }
     }
 
     final outSub = proc.stdout.listen(onBytes, onError: (_) {});
@@ -251,6 +284,7 @@ class ProcessManager {
     unawaited(
       proc.exitCode.then((rc) async {
         await Future<void>.delayed(const Duration(milliseconds: 35));
+        flushPendingBytes();
         mp.exitCodeValue = rc;
         mp.endedAt = DateTime.now();
         if (!mp.exitCompleter.isCompleted) {

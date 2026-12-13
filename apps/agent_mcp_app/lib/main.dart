@@ -391,8 +391,13 @@ class _ConsoleShellScreenState extends State<ConsoleShellScreen>
     final tool = (ev['tool'] ?? '').toString();
     final source = (ev['source'] ?? '').toString();
     final summary = (ev['summary'] ?? '').toString();
-    final result = (ev['result'] ?? '').toString();
-    final args = ev['args'] != null ? jsonEncode(ev['args']) : '';
+    final rawResult = (ev['result'] ?? '').toString();
+    final result = rawResult.length > 600 ? rawResult.substring(0, 600) : rawResult;
+    var args = '';
+    if (ev['args'] != null) {
+      final rawArgs = jsonEncode(ev['args']);
+      args = rawArgs.length > 1000 ? rawArgs.substring(0, 1000) : rawArgs;
+    }
     return '$tool $source $summary $result $args'.toLowerCase();
   }
 
@@ -529,7 +534,7 @@ class _ConsoleShellScreenState extends State<ConsoleShellScreen>
     try {
       final auth = await widget.backend.checkAuthState();
       _serverName = (auth['server_name'] ?? widget.backend.activeNode.name).toString();
-      _version = (auth['version'] ?? '3.5.9').toString();
+      _version = (auth['version'] ?? '3.5.12').toString();
       _dashboardMode =
           auth['dashboard_mode'] == true || widget.backend.isRemoteNodeActive;
       _authenticated = auth['authenticated'] == true;
@@ -840,7 +845,7 @@ class _ConsoleShellScreenState extends State<ConsoleShellScreen>
     if (!mounted) return;
     _pendingEventBatch.add(rawEv);
     _eventFlushTimer ??= Timer(
-      const Duration(milliseconds: 48),
+      const Duration(milliseconds: 150),
       _flushPendingEvents,
     );
   }

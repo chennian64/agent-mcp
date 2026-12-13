@@ -429,7 +429,7 @@ def _download_range_slice(art: dict, token: str, start: int, end: int, dest_part
         tmp_part = dest_part.with_suffix(dest_part.suffix + ".dl")
         cmd = [
             "curl.exe", "-fsSL",
-            "--connect-timeout", "12", "--max-time", "90",
+            "--connect-timeout", "15", "--max-time", "300",
             "-r", f"{start}-{end}",
             "-o", str(tmp_part),
         ]
@@ -438,7 +438,7 @@ def _download_range_slice(art: dict, token: str, start: int, end: int, dest_part
         else:
             cmd.extend(["--noproxy", "*"])
         cmd.append(signed_url)
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=100, check=False)
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=315, check=False)
         if proc.returncode == 0 and tmp_part.is_file() and tmp_part.stat().st_size == expected:
             tmp_part.replace(dest_part)
             return expected
@@ -553,11 +553,11 @@ def download_ci_bundle(tag: str, out_dir: pathlib.Path) -> None:
             bundle_parts[art_name] = parts
 
         if all_tasks:
-            print(f"[DL] Fetching {len(all_tasks)} slices (~{len(all_tasks)*3} MB) across 32 workers...", flush=True)
+            print(f"[DL] Fetching {len(all_tasks)} slices (~{len(all_tasks)*3} MB) across 12 workers...", flush=True)
             done_cnt = 0
             done_bytes = 0
             t0 = time.monotonic()
-            with concurrent.futures.ThreadPoolExecutor(max_workers=32) as pool:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
                 fut_map = {
                     pool.submit(_download_range_slice, a, token, s, e, pf, socks_hp): a["name"]
                     for (a, s, e, pf) in all_tasks

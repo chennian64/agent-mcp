@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:typed_data';
 
 import 'package:path/path.dart' as p;
@@ -429,7 +430,7 @@ class PrivFs {
     if (await useBridgeForPath(targetPath)) {
       return PrivilegedExecutor.instance.fsStat(targetPath);
     }
-    final type = FileSystemEntity.typeSync(targetPath);
+    final type = await FileSystemEntity.type(targetPath);
     if (type == FileSystemEntityType.notFound) {
       return PrivStat(
         exists: false,
@@ -438,7 +439,7 @@ class PrivFs {
         modified: DateTime.fromMillisecondsSinceEpoch(0),
       );
     }
-    final st = FileStat.statSync(targetPath);
+    final st = await FileStat.stat(targetPath);
     return PrivStat(
       exists: true,
       type: type == FileSystemEntityType.directory ? 'directory' : 'file',
@@ -457,33 +458,38 @@ class PrivFs {
     return st.isFile;
   }
 
-  static Future<List<PrivDirEntry>> listDir(String dirPath) async {
+  static Future<List<PrivDirEntry>> listDir(
+    String dirPath, {
+    bool includeSizes = true,
+  }) async {
     if (await useBridgeForPath(dirPath)) {
       return PrivilegedExecutor.instance.fsList(dirPath);
     }
-    final entries = Directory(dirPath).listSync(followLinks: false);
-    return entries.map((e) {
-      final isDir = e is Directory;
-      var sz = 0;
-      if (!isDir) {
-        try {
-          sz = File(e.path).lengthSync();
-        } catch (_) {}
-      }
-      return PrivDirEntry(
-        name: p.basename(e.path),
-        path: e.path,
-        isDirectory: isDir,
-        size: sz,
-      );
-    }).toList();
+    return Isolate.run(() {
+      final entries = Directory(dirPath).listSync(followLinks: false);
+      return entries.map((e) {
+        final isDir = e is Directory;
+        var sz = 0;
+        if (!isDir && includeSizes) {
+          try {
+            sz = File(e.path).lengthSync();
+          } catch (_) {}
+        }
+        return PrivDirEntry(
+          name: p.basename(e.path),
+          path: e.path,
+          isDirectory: isDir,
+          size: sz,
+        );
+      }).toList();
+    });
   }
 
   static Future<Uint8List> readBytes(String targetPath) async {
     if (await useBridgeForPath(targetPath)) {
       return PrivilegedExecutor.instance.fsReadBytes(targetPath);
     }
-    return File(targetPath).readAsBytesSync();
+    return await File(targetPath).readAsBytes();
   }
 
   /// Opens a zero-buffering read stream for [targetPath] over optional [start]..[end]
@@ -501,6 +507,9 @@ class PrivFs {
 
   static Future<DecodedTextFile> readText(String targetPath) async {
     final bytes = await readBytes(targetPath);
+    if (bytes.length >= 131072) {
+      return Isolate.run(() => decodeTextBytesSmart(bytes, targetPath));
+    }
     return decodeTextBytesSmart(bytes, targetPath);
   }
 
@@ -518,9 +527,9 @@ class PrivFs {
     }
     final f = File(targetPath);
     if (createParents) {
-      f.parent.createSync(recursive: true);
+      await f.parent.create(recursive: true);
     }
-    f.writeAsBytesSync(bytes, flush: true);
+    await f.writeAsBytes(bytes, flush: false);
     return bytes.length;
   }
 
@@ -543,12 +552,14 @@ class PrivFs {
       await PrivilegedExecutor.instance.fsOp(action: 'delete', src: targetPath);
       return;
     }
-    final type = FileSystemEntity.typeSync(targetPath);
-    if (type == FileSystemEntityType.directory) {
-      Directory(targetPath).deleteSync(recursive: recursive);
-    } else if (type != FileSystemEntityType.notFound) {
-      File(targetPath).deleteSync();
-    }
+    await Isolate.run(() {
+      final type = FileSystemEntity.typeSync(targetPath);
+      if (type == FileSystemEntityType.directory) {
+        Directory(targetPath).deleteSync(recursive: recursive);
+      } else if (type != FileSystemEntityType.notFound) {
+        File(targetPath).deleteSync();
+      }
+    });
   }
 
   static Future<void> move(
@@ -565,29 +576,31 @@ class PrivFs {
       );
       return;
     }
-    final dstType = FileSystemEntity.typeSync(dstPath);
-    if (dstType == FileSystemEntityType.directory) {
-      Directory(dstPath).deleteSync(recursive: true);
-    } else if (dstType == FileSystemEntityType.file) {
-      File(dstPath).deleteSync();
-    }
-    File(dstPath).parent.createSync(recursive: true);
-    final srcType = FileSystemEntity.typeSync(srcPath);
-    try {
-      if (srcType == FileSystemEntityType.directory) {
-        Directory(srcPath).renameSync(dstPath);
-      } else {
-        File(srcPath).renameSync(dstPath);
+    await Isolate.run(() {
+      final dstType = FileSystemEntity.typeSync(dstPath);
+      if (dstType == FileSystemEntityType.directory) {
+        Directory(dstPath).deleteSync(recursive: true);
+      } else if (dstType == FileSystemEntityType.file) {
+        File(dstPath).deleteSync();
       }
-    } on FileSystemException {
-      if (srcType == FileSystemEntityType.directory) {
-        _copyDirLocal(Directory(srcPath), Directory(dstPath));
-        Directory(srcPath).deleteSync(recursive: true);
-      } else {
-        File(srcPath).copySync(dstPath);
-        File(srcPath).deleteSync();
+      File(dstPath).parent.createSync(recursive: true);
+      final srcType = FileSystemEntity.typeSync(srcPath);
+      try {
+        if (srcType == FileSystemEntityType.directory) {
+          Directory(srcPath).renameSync(dstPath);
+        } else {
+          File(srcPath).renameSync(dstPath);
+        }
+      } on FileSystemException {
+        if (srcType == FileSystemEntityType.directory) {
+          _copyDirLocal(Directory(srcPath), Directory(dstPath));
+          Directory(srcPath).deleteSync(recursive: true);
+        } else {
+          File(srcPath).copySync(dstPath);
+          File(srcPath).deleteSync();
+        }
       }
-    }
+    });
   }
 
   static Future<void> copy(
@@ -604,13 +617,15 @@ class PrivFs {
       );
       return;
     }
-    File(dstPath).parent.createSync(recursive: true);
-    final srcType = FileSystemEntity.typeSync(srcPath);
-    if (srcType == FileSystemEntityType.directory) {
-      _copyDirLocal(Directory(srcPath), Directory(dstPath));
-    } else {
-      File(srcPath).copySync(dstPath);
-    }
+    await Isolate.run(() {
+      File(dstPath).parent.createSync(recursive: true);
+      final srcType = FileSystemEntity.typeSync(srcPath);
+      if (srcType == FileSystemEntityType.directory) {
+        _copyDirLocal(Directory(srcPath), Directory(dstPath));
+      } else {
+        File(srcPath).copySync(dstPath);
+      }
+    });
   }
 
   static void _copyDirLocal(Directory src, Directory dst) {

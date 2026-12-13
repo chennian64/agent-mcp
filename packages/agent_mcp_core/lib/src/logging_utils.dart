@@ -69,6 +69,7 @@ class McpLogger {
   LogLevel minLevel = LogLevel.info;
   bool useColor = true;
   File? logFile;
+  IOSink? _logSink;
   bool quietStderr = Platform.isWindows &&
       Platform.resolvedExecutable.toLowerCase().endsWith('agent_mcp_app.exe');
 
@@ -85,11 +86,21 @@ class McpLogger {
         Platform.resolvedExecutable.toLowerCase().endsWith('agent_mcp_app.exe');
     quietStderr = quiet || isWinGuiExe;
     useColor = !noColor && stderr.hasTerminal;
+    final prevSink = _logSink;
+    _logSink = null;
+    if (prevSink != null) {
+      unawaited(prevSink.close().catchError((_) {}));
+    }
     if (logFilePath != null && logFilePath.trim().isNotEmpty) {
       final resolved = expandAndResolvePath(logFilePath.trim());
       final f = File(resolved);
       f.parent.createSync(recursive: true);
       logFile = f;
+      try {
+        _logSink = f.openWrite(mode: FileMode.append);
+      } catch (_) {
+        _logSink = null;
+      }
     } else {
       logFile = null;
     }
@@ -127,10 +138,18 @@ class McpLogger {
     final lvlCol = '[${label.padRight(7)}]';
     final plain = '$ts $lvlCol $srcCol $msg';
 
-    if (logFile != null) {
+    if (_logSink != null) {
       try {
-        logFile!.writeAsStringSync('$plain\n', mode: FileMode.append);
-      } catch (_) {}
+        _logSink!.writeln(plain);
+      } catch (_) {
+        _logSink = null;
+      }
+    } else if (logFile != null) {
+      unawaited(
+        logFile!
+            .writeAsString('$plain\n', mode: FileMode.append)
+            .catchError((_) => logFile!),
+      );
     }
 
     if (quietStderr) return;
@@ -206,6 +225,78 @@ dynamic _redactDynamic(dynamic value, int depth) {
 
 Map<String, dynamic> redactArgs(Map<String, dynamic> args) {
   final res = _redactDynamic(args, 0);
+  return res is Map<String, dynamic> ? res : Map<String, dynamic>.from(res as Map);
+}
+
+dynamic _truncateEventDynamic(
+  dynamic value, {
+  required int maxStringLen,
+  required int maxListItems,
+  required int maxDepth,
+  int depth = 0,
+}) {
+  if (value == null) return null;
+  if (depth > maxDepth) return '... (max depth reached)';
+  if (value is String) {
+    if (value.length <= maxStringLen) return value;
+    final lineCount = '\n'.allMatches(value).length + 1;
+    return '${value.substring(0, maxStringLen)}\n... (truncated for activity feed, total ${value.length} chars, $lineCount lines)';
+  }
+  if (value is List) {
+    final capped = value
+        .take(maxListItems)
+        .map(
+          (item) => _truncateEventDynamic(
+            item,
+            maxStringLen: maxStringLen,
+            maxListItems: maxListItems,
+            maxDepth: maxDepth,
+            depth: depth + 1,
+          ),
+        )
+        .toList();
+    if (value.length > maxListItems) {
+      capped.add('... (+${value.length - maxListItems} more items)');
+    }
+    return capped;
+  }
+  if (value is Map) {
+    final out = <String, dynamic>{};
+    var count = 0;
+    for (final entry in value.entries) {
+      if (count >= maxListItems) {
+        out['_truncated_keys'] = '+${value.length - count} more keys';
+        break;
+      }
+      out[entry.key.toString()] = _truncateEventDynamic(
+        entry.value,
+        maxStringLen: maxStringLen,
+        maxListItems: maxListItems,
+        maxDepth: maxDepth,
+        depth: depth + 1,
+      );
+      count++;
+    }
+    return out;
+  }
+  return value;
+}
+
+/// Returns a bounded, UI-safe copy of redacted tool arguments so large
+/// payloads (e.g. 45KB `create_file` bodies) never stall the event bus,
+/// SSE streams, search-blob indexing, or Flutter detail rendering.
+Map<String, dynamic> truncateArgsForEvent(
+  Map<String, dynamic> redactedArgs, {
+  int maxStringLen = 1200,
+  int maxListItems = 30,
+  int maxDepth = 6,
+}) {
+  final res = _truncateEventDynamic(
+    redactedArgs,
+    maxStringLen: maxStringLen,
+    maxListItems: maxListItems,
+    maxDepth: maxDepth,
+  );
   return res is Map<String, dynamic> ? res : Map<String, dynamic>.from(res as Map);
 }
 

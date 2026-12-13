@@ -1108,7 +1108,7 @@ class _IoConsoleBackend extends ConsoleBackend {
     if (isRemoteNodeActive) {
       return _guardRemote((c) => c.getStorage());
     }
-    return {'ok': true, 'stats': getStorageStats()};
+    return {'ok': true, 'stats': await getStorageStatsAsync()};
   }
 
   @override
@@ -1117,8 +1117,8 @@ class _IoConsoleBackend extends ConsoleBackend {
       return _guardRemote((c) => c.cleanStorageTarget(target));
     }
     if (target == 'logs') StructuredEventBus.instance.clearHistory();
-    final res = cleanStorage(target);
-    res['stats'] = getStorageStats();
+    final res = await cleanStorageAsync(target);
+    res['stats'] = await getStorageStatsAsync();
     return res;
   }
 

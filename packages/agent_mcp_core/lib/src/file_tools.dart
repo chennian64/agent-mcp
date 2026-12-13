@@ -180,6 +180,437 @@ bool isIgnoredEntry(
   return false;
 }
 
+const Duration kDefaultFsWalkTimeout = Duration(seconds: 15);
+const int kDefaultFsMaxScannedEntries = 50000;
+const int kDefaultFsMaxScannedDirs = 5000;
+
+/// Immutable, isolate-sendable snapshot of the active profile's filesystem
+/// access policy so recursive traversals can enforce identical security rules
+/// inside a background worker Isolate without touching main-isolate singletons.
+class _FsAccessSnapshot {
+  final bool allowAllRoots;
+  final List<String> roots;
+  final bool allowSecrets;
+  final String configDirResolved;
+  final String dataDirResolved;
+  final String configFileResolved;
+
+  const _FsAccessSnapshot({
+    required this.allowAllRoots,
+    required this.roots,
+    required this.allowSecrets,
+    required this.configDirResolved,
+    required this.dataDirResolved,
+    required this.configFileResolved,
+  });
+
+  factory _FsAccessSnapshot.capture(ServerConfig config) {
+    final policy = getEffectivePolicy(config);
+    final storage = StoragePaths.instance;
+    return _FsAccessSnapshot(
+      allowAllRoots: policy.allowAllRoots,
+      roots: List<String>.unmodifiable(policy.roots),
+      allowSecrets: policy.allowSecrets,
+      configDirResolved: expandAndResolvePath(storage.configDir.path),
+      dataDirResolved: expandAndResolvePath(storage.dataDir.path),
+      configFileResolved: expandAndResolvePath(config.configFile.path),
+    );
+  }
+
+  bool isAllowed(String candidatePath) {
+    final norm = p.normalize(p.absolute(candidatePath));
+    if (!allowAllRoots) {
+      if (roots.isEmpty) return false;
+      if (!roots.any((r) => matchesRootWhitelistRule(norm, r))) return false;
+    }
+    if (!allowSecrets) {
+      final isSameCfg = Platform.isWindows
+          ? norm.toLowerCase() == configFileResolved.toLowerCase()
+          : norm == configFileResolved;
+      if (isSameCfg ||
+          isWithin(norm, configDirResolved) ||
+          isWithin(norm, dataDirResolved)) {
+        return false;
+      }
+      final baseLower = p.basename(norm).toLowerCase();
+      if (baseLower != '.env.example') {
+        for (final pat in secretFilenamePatterns) {
+          if (wildcardMatch(baseLower, pat.toLowerCase(), caseSensitive: false)) {
+            return false;
+          }
+        }
+      }
+      final parts = p.split(norm);
+      if (parts.any((part) => secretDirParts.contains(part.toLowerCase()))) {
+        return false;
+      }
+    }
+    return true;
+  }
+}
+
+class _FsWalkBudget {
+  final Stopwatch _sw = Stopwatch()..start();
+  final int maxTimeoutMs;
+  int scannedEntries = 0;
+  int scannedDirs = 0;
+  String? stopReason;
+
+  _FsWalkBudget({Duration timeout = kDefaultFsWalkTimeout})
+      : maxTimeoutMs = timeout.inMilliseconds;
+
+  bool get exceeded {
+    if (stopReason != null) return true;
+    if (_sw.elapsedMilliseconds >= maxTimeoutMs) {
+      stopReason =
+          'traversal time budget (${(maxTimeoutMs / 1000).toStringAsFixed(0)}s) reached after scanning $scannedEntries entries';
+      return true;
+    }
+    if (scannedEntries >= kDefaultFsMaxScannedEntries) {
+      stopReason = 'scan safety cap ($kDefaultFsMaxScannedEntries entries) reached';
+      return true;
+    }
+    if (scannedDirs >= kDefaultFsMaxScannedDirs) {
+      stopReason = 'directory safety cap ($kDefaultFsMaxScannedDirs dirs) reached';
+      return true;
+    }
+    return false;
+  }
+}
+
+String _listDirInWorker({
+  required String rootPath,
+  required int maxDepth,
+  required bool showHidden,
+  required int maxEntries,
+  required List<String> giPatterns,
+}) {
+  final budget = _FsWalkBudget();
+  final lines = <String>['$rootPath/'];
+  var count = 0;
+  var hitLimit = false;
+
+  void walk(String curDir, int depth, String prefix) {
+    if (depth > maxDepth || hitLimit || budget.exceeded) return;
+    budget.scannedDirs++;
+    List<FileSystemEntity> rawEntries;
+    try {
+      rawEntries = Directory(curDir).listSync(followLinks: false);
+    } on FileSystemException {
+      lines.add('$prefix[Permission Denied]');
+      return;
+    }
+
+    final visible = <({String name, String path, bool isDir})>[];
+    for (final e in rawEntries) {
+      budget.scannedEntries++;
+      if (budget.exceeded) break;
+      final name = p.basename(e.path);
+      final relPosix = p.relative(e.path, from: rootPath).replaceAll(r'\', '/');
+      if (!isIgnoredEntry(relPosix, name, giPatterns, showHidden: showHidden)) {
+        visible.add((name: name, path: e.path, isDir: e is Directory));
+      }
+    }
+
+    visible.sort((a, b) {
+      final aDir = a.isDir ? 0 : 1;
+      final bDir = b.isDir ? 0 : 1;
+      if (aDir != bDir) return aDir.compareTo(bDir);
+      return a.name.toLowerCase().compareTo(b.name.toLowerCase());
+    });
+
+    for (var idx = 0; idx < visible.length; idx++) {
+      if (count >= maxEntries) {
+        hitLimit = true;
+        return;
+      }
+      if (budget.exceeded) return;
+      final entry = visible[idx];
+      final isLast = idx == visible.length - 1;
+      final connector = isLast ? '└── ' : '├── ';
+      final childPrefix = prefix + (isLast ? '    ' : '│   ');
+      count++;
+      if (entry.isDir) {
+        lines.add('$prefix$connector${entry.name}/');
+        walk(entry.path, depth + 1, childPrefix);
+      } else {
+        var sz = 0;
+        try {
+          sz = File(entry.path).lengthSync();
+        } catch (_) {}
+        lines.add('$prefix$connector${entry.name} ($sz B)');
+      }
+    }
+  }
+
+  walk(rootPath, 1, '');
+  if (budget.stopReason != null) {
+    lines.add(
+      '\n[Stopped early: ${budget.stopReason}. Narrow path or reduce max_depth.]',
+    );
+  } else if (hitLimit) {
+    lines.add(
+      '\n[Truncated at $maxEntries entries. Narrow path or reduce max_depth.]',
+    );
+  }
+  return lines.join('\n');
+}
+
+String _globFilesInWorker({
+  required String rootPath,
+  required String pattern,
+  required int maxResults,
+  required List<String> giPatterns,
+  required _FsAccessSnapshot access,
+}) {
+  final budget = _FsWalkBudget();
+  final matches = <String>[];
+  final normalizedPat =
+      pattern.startsWith('**/') ? pattern.substring(3) : pattern;
+
+  void scan(String dirPath) {
+    if (matches.length >= maxResults || budget.exceeded) return;
+    budget.scannedDirs++;
+    List<FileSystemEntity> rawEntries;
+    try {
+      rawEntries = Directory(dirPath).listSync(followLinks: false);
+    } catch (_) {
+      return;
+    }
+
+    final items = <({String name, String path, bool isDir})>[];
+    for (final e in rawEntries) {
+      budget.scannedEntries++;
+      if (budget.exceeded) break;
+      items.add((name: p.basename(e.path), path: e.path, isDir: e is Directory));
+    }
+    items.sort((a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()));
+
+    final subDirs = <String>[];
+    for (final it in items) {
+      if (matches.length >= maxResults || budget.exceeded) return;
+      final relPosix =
+          p.relative(it.path, from: rootPath).replaceAll(r'\', '/');
+      if (isIgnoredEntry(relPosix, it.name, giPatterns, showHidden: false)) {
+        continue;
+      }
+      if (it.isDir) {
+        subDirs.add(it.path);
+      } else {
+        final matched = wildcardMatch(relPosix, pattern) ||
+            wildcardMatch(relPosix, normalizedPat) ||
+            wildcardMatch(it.name, pattern) ||
+            wildcardMatch(it.name, normalizedPat);
+        if (matched && access.isAllowed(it.path)) {
+          matches.add(it.path);
+          if (matches.length >= maxResults) return;
+        }
+      }
+    }
+    for (final sd in subDirs) {
+      if (matches.length >= maxResults || budget.exceeded) return;
+      scan(sd);
+    }
+  }
+
+  scan(rootPath);
+  if (matches.isEmpty) {
+    if (budget.stopReason != null) {
+      return "No files matched '$pattern' before stopping (${budget.stopReason}). Narrow the target path.";
+    }
+    return "No files matched '$pattern' under $rootPath.";
+  }
+  final suffixParts = <String>[];
+  if (matches.length >= maxResults) {
+    suffixParts.add('[Showing first $maxResults matches]');
+  }
+  if (budget.stopReason != null) {
+    suffixParts.add('[Stopped early: ${budget.stopReason}; narrow path for full scan]');
+  }
+  final suffix = suffixParts.isEmpty ? '' : '\n${suffixParts.join('\n')}';
+  return '${matches.join('\n')}$suffix';
+}
+
+String _searchTextInWorker({
+  required String targetPath,
+  required bool targetIsFile,
+  required String pattern,
+  required bool useRegex,
+  required bool caseSensitive,
+  required String? globFilter,
+  required int contextLines,
+  required int maxResults,
+  required List<String> giPatterns,
+  required _FsAccessSnapshot access,
+}) {
+  final RegExp compiled;
+  try {
+    compiled = RegExp(
+      useRegex ? pattern : RegExp.escape(pattern),
+      caseSensitive: caseSensitive,
+    );
+  } on FormatException catch (e) {
+    return "Error: Invalid regex '$pattern': ${e.message}";
+  }
+
+  final budget = _FsWalkBudget();
+  final hits = <String>[];
+  var matchCount = 0;
+
+  bool scanFile(String fpPath) {
+    int fpSize;
+    try {
+      fpSize = File(fpPath).lengthSync();
+    } catch (_) {
+      return false;
+    }
+    if (fpSize > 8 * 1024 * 1024) return false;
+    DecodedTextFile dec;
+    try {
+      dec = readTextSmart(File(fpPath));
+    } catch (_) {
+      return false;
+    }
+    final fileLines = splitLinesNoEol(dec.text);
+    for (var idx = 1; idx <= fileLines.length; idx++) {
+      final line = fileLines[idx - 1];
+      if (compiled.hasMatch(line)) {
+        matchCount++;
+        if (contextLines == 0) {
+          hits.add('$fpPath:$idx:$line');
+        } else {
+          final startC = max(1, idx - contextLines);
+          final endC = min(fileLines.length, idx + contextLines);
+          hits.add('--- $fpPath:$idx ---');
+          for (var ci = startC; ci <= endC; ci++) {
+            final marker = ci == idx ? '>' : ' ';
+            hits.add('$marker $ci: ${fileLines[ci - 1]}');
+          }
+        }
+        if (matchCount >= maxResults) {
+          hits.add('... [Stopped after $maxResults matches]');
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  if (targetIsFile) {
+    scanFile(targetPath);
+  } else {
+    void walk(String dirPath) {
+      if (matchCount >= maxResults || budget.exceeded) return;
+      budget.scannedDirs++;
+      List<FileSystemEntity> rawEntries;
+      try {
+        rawEntries = Directory(dirPath).listSync(followLinks: false);
+      } catch (_) {
+        return;
+      }
+      final children = <({String name, String path, bool isDir})>[];
+      for (final e in rawEntries) {
+        budget.scannedEntries++;
+        if (budget.exceeded) break;
+        children.add(
+          (name: p.basename(e.path), path: e.path, isDir: e is Directory),
+        );
+      }
+      children.sort(
+        (a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
+      );
+      for (final ch in children) {
+        if (matchCount >= maxResults || budget.exceeded) return;
+        final relPosix =
+            p.relative(ch.path, from: targetPath).replaceAll(r'\', '/');
+        if (isIgnoredEntry(relPosix, ch.name, giPatterns, showHidden: false)) {
+          continue;
+        }
+        if (ch.isDir) {
+          walk(ch.path);
+        } else {
+          if (globFilter != null &&
+              globFilter.isNotEmpty &&
+              !wildcardMatch(ch.name, globFilter)) {
+            continue;
+          }
+          if (access.isAllowed(ch.path)) {
+            if (scanFile(ch.path)) return;
+          }
+        }
+      }
+    }
+
+    walk(targetPath);
+  }
+
+  if (hits.isEmpty) {
+    if (budget.stopReason != null) {
+      return "No matches found for '$pattern' before stopping (${budget.stopReason}). Narrow the target path.";
+    }
+    return "No matches found for '$pattern' in $targetPath.";
+  }
+  if (budget.stopReason != null && matchCount < maxResults) {
+    hits.add('... [Stopped early: ${budget.stopReason}; narrow path for full search]');
+  }
+  return hits.join('\n');
+}
+
+({List<String> files, String? stopReason}) _collectReplaceCandidatesInWorker({
+  required String targetPath,
+  required String? globFilter,
+  required List<String> giPatterns,
+  required _FsAccessSnapshot access,
+}) {
+  final budget = _FsWalkBudget();
+  final candidates = <String>[];
+
+  void walk(String dirPath) {
+    if (budget.exceeded) return;
+    budget.scannedDirs++;
+    List<FileSystemEntity> rawEntries;
+    try {
+      rawEntries = Directory(dirPath).listSync(followLinks: false);
+    } catch (_) {
+      return;
+    }
+    final children = <({String name, String path, bool isDir})>[];
+    for (final e in rawEntries) {
+      budget.scannedEntries++;
+      if (budget.exceeded) break;
+      children.add(
+        (name: p.basename(e.path), path: e.path, isDir: e is Directory),
+      );
+    }
+    children.sort(
+      (a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
+    );
+    for (final ch in children) {
+      if (budget.exceeded) return;
+      final relPosix =
+          p.relative(ch.path, from: targetPath).replaceAll(r'\', '/');
+      if (isIgnoredEntry(relPosix, ch.name, giPatterns, showHidden: false)) {
+        continue;
+      }
+      if (ch.isDir) {
+        walk(ch.path);
+      } else {
+        if (globFilter != null &&
+            globFilter.isNotEmpty &&
+            !wildcardMatch(ch.name, globFilter)) {
+          continue;
+        }
+        if (access.isAllowed(ch.path)) {
+          candidates.add(ch.path);
+        }
+      }
+    }
+  }
+
+  walk(targetPath);
+  return (files: candidates, stopReason: budget.stopReason);
+}
+
 String _formatLocalTime(DateTime dt) {
   String two(int n) => n.toString().padLeft(2, '0');
   final l = dt.toLocal();
@@ -644,12 +1075,29 @@ void registerFileTools(
       }
 
       final giPatterns = await loadGitignorePatternsPath(rootPath);
+      if (!await PrivFs.useBridgeForPath(rootPath)) {
+        return Isolate.run(
+          () => _listDirInWorker(
+            rootPath: rootPath,
+            maxDepth: maxDepth,
+            showHidden: showHidden,
+            maxEntries: maxEntries,
+            giPatterns: giPatterns,
+          ),
+        );
+      }
+
+      final budget = _FsWalkBudget();
       final lines = <String>['$rootPath/'];
       var count = 0;
       var hitLimit = false;
 
       Future<void> walk(String curDir, int depth, String prefix) async {
-        if (depth > maxDepth || hitLimit) return;
+        if (depth > maxDepth || hitLimit || budget.exceeded) return;
+        budget.scannedDirs++;
+        if (budget.scannedDirs % 16 == 0) {
+          await Future<void>.delayed(Duration.zero);
+        }
         List<PrivDirEntry> entries;
         try {
           entries = await PrivFs.listDir(curDir);
@@ -666,6 +1114,8 @@ void registerFileTools(
 
         final visible = <PrivDirEntry>[];
         for (final e in entries) {
+          budget.scannedEntries++;
+          if (budget.exceeded) break;
           final relPosix =
               p.relative(e.path, from: rootPath).replaceAll(r'\', '/');
           if (!isIgnoredEntry(
@@ -683,6 +1133,7 @@ void registerFileTools(
             hitLimit = true;
             return;
           }
+          if (budget.exceeded) return;
           final entry = visible[idx];
           final isLast = idx == visible.length - 1;
           final connector = isLast ? '└── ' : '├── ';
@@ -698,7 +1149,11 @@ void registerFileTools(
       }
 
       await walk(rootPath, 1, '');
-      if (hitLimit) {
+      if (budget.stopReason != null) {
+        lines.add(
+          '\n[Stopped early: ${budget.stopReason}. Narrow path or reduce max_depth.]',
+        );
+      } else if (hitLimit) {
         lines.add(
           '\n[Truncated at $maxEntries entries. Narrow path or reduce max_depth.]',
         );
@@ -747,15 +1202,33 @@ void registerFileTools(
       }
 
       final giPatterns = await loadGitignorePatternsPath(rootPath);
+      if (!await PrivFs.useBridgeForPath(rootPath)) {
+        final access = _FsAccessSnapshot.capture(config);
+        return Isolate.run(
+          () => _globFilesInWorker(
+            rootPath: rootPath,
+            pattern: pattern,
+            maxResults: maxResults,
+            giPatterns: giPatterns,
+            access: access,
+          ),
+        );
+      }
+
+      final budget = _FsWalkBudget();
       final matches = <String>[];
       final normalizedPat =
           pattern.startsWith('**/') ? pattern.substring(3) : pattern;
 
       Future<void> scan(String dirPath) async {
-        if (matches.length >= maxResults) return;
+        if (matches.length >= maxResults || budget.exceeded) return;
+        budget.scannedDirs++;
+        if (budget.scannedDirs % 16 == 0) {
+          await Future<void>.delayed(Duration.zero);
+        }
         List<PrivDirEntry> items;
         try {
-          items = await PrivFs.listDir(dirPath);
+          items = await PrivFs.listDir(dirPath, includeSizes: false);
         } catch (_) {
           return;
         }
@@ -764,6 +1237,8 @@ void registerFileTools(
         );
         final subDirs = <String>[];
         for (final it in items) {
+          budget.scannedEntries++;
+          if (budget.exceeded) return;
           final relPosix =
               p.relative(it.path, from: rootPath).replaceAll(r'\', '/');
           if (isIgnoredEntry(relPosix, it.name, giPatterns, showHidden: false)) {
@@ -783,18 +1258,26 @@ void registerFileTools(
           }
         }
         for (final sd in subDirs) {
-          if (matches.length >= maxResults) return;
+          if (matches.length >= maxResults || budget.exceeded) return;
           await scan(sd);
         }
       }
 
       await scan(rootPath);
       if (matches.isEmpty) {
+        if (budget.stopReason != null) {
+          return "No files matched '$pattern' before stopping (${budget.stopReason}). Narrow the target path.";
+        }
         return "No files matched '$pattern' under $rootPath.";
       }
-      final suffix = matches.length >= maxResults
-          ? '\n[Showing first $maxResults matches]'
-          : '';
+      final suffixParts = <String>[];
+      if (matches.length >= maxResults) {
+        suffixParts.add('[Showing first $maxResults matches]');
+      }
+      if (budget.stopReason != null) {
+        suffixParts.add('[Stopped early: ${budget.stopReason}; narrow path for full scan]');
+      }
+      final suffix = suffixParts.isEmpty ? '' : '\n${suffixParts.join('\n')}';
       return '${matches.join('\n')}$suffix';
     },
   );
@@ -924,6 +1407,27 @@ void registerFileTools(
         }
       }
 
+      if (!await PrivFs.useBridgeForPath(targetPath)) {
+        final giPatterns = st.isFile
+            ? const <String>[]
+            : await loadGitignorePatternsPath(targetPath);
+        final access = _FsAccessSnapshot.capture(config);
+        return Isolate.run(
+          () => _searchTextInWorker(
+            targetPath: targetPath,
+            targetIsFile: st.isFile,
+            pattern: pattern,
+            useRegex: useRegex,
+            caseSensitive: caseSensitive,
+            globFilter: globFilter,
+            contextLines: contextLines,
+            maxResults: maxResults,
+            giPatterns: giPatterns,
+            access: access,
+          ),
+        );
+      }
+
       final RegExp compiled;
       try {
         compiled = RegExp(
@@ -934,6 +1438,7 @@ void registerFileTools(
         return "Error: Invalid regex '$pattern': ${e.message}";
       }
 
+      final budget = _FsWalkBudget();
       if (st.isFile) {
         if (st.size > 8 * 1024 * 1024) {
           return 'Error: File is larger than 8MB; narrow the search or use read_file with offset/limit.';
@@ -954,6 +1459,11 @@ void registerFileTools(
         final filesToScan = <(String, int)>[];
         final giPatterns = await loadGitignorePatternsPath(targetPath);
         Future<void> collect(String dirPath) async {
+          if (budget.exceeded) return;
+          budget.scannedDirs++;
+          if (budget.scannedDirs % 16 == 0) {
+            await Future<void>.delayed(Duration.zero);
+          }
           List<PrivDirEntry> children;
           try {
             children = await PrivFs.listDir(dirPath);
@@ -964,6 +1474,8 @@ void registerFileTools(
             (a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
           );
           for (final ch in children) {
+            budget.scannedEntries++;
+            if (budget.exceeded) return;
             final relPosix =
                 p.relative(ch.path, from: targetPath).replaceAll(r'\', '/');
             if (isIgnoredEntry(relPosix, ch.name, giPatterns, showHidden: false)) {
@@ -1371,42 +1883,66 @@ void registerFileTools(
       }
 
       final candidates = <String>[];
+      String? scanStopReason;
       if (st.isFile) {
         candidates.add(targetPath);
       } else {
         final giPatterns = await loadGitignorePatternsPath(targetPath);
-        Future<void> walk(String dirPath) async {
-          List<PrivDirEntry> children;
-          try {
-            children = await PrivFs.listDir(dirPath);
-          } catch (_) {
-            return;
-          }
-          children.sort(
-            (a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
+        if (!await PrivFs.useBridgeForPath(targetPath)) {
+          final access = _FsAccessSnapshot.capture(config);
+          final workerRes = await Isolate.run(
+            () => _collectReplaceCandidatesInWorker(
+              targetPath: targetPath,
+              globFilter: globFilter,
+              giPatterns: giPatterns,
+              access: access,
+            ),
           );
-          for (final ch in children) {
-            final relPosix =
-                p.relative(ch.path, from: targetPath).replaceAll(r'\', '/');
-            if (isIgnoredEntry(relPosix, ch.name, giPatterns, showHidden: false)) {
-              continue;
+          candidates.addAll(workerRes.files);
+          scanStopReason = workerRes.stopReason;
+        } else {
+          final budget = _FsWalkBudget();
+          Future<void> walk(String dirPath) async {
+            if (budget.exceeded) return;
+            budget.scannedDirs++;
+            if (budget.scannedDirs % 16 == 0) {
+              await Future<void>.delayed(Duration.zero);
             }
-            if (ch.isDirectory) {
-              await walk(ch.path);
-            } else {
-              if (globFilter != null &&
-                  globFilter.isNotEmpty &&
-                  !wildcardMatch(ch.name, globFilter)) {
+            List<PrivDirEntry> children;
+            try {
+              children = await PrivFs.listDir(dirPath, includeSizes: false);
+            } catch (_) {
+              return;
+            }
+            children.sort(
+              (a, b) => a.name.toLowerCase().compareTo(b.name.toLowerCase()),
+            );
+            for (final ch in children) {
+              budget.scannedEntries++;
+              if (budget.exceeded) return;
+              final relPosix =
+                  p.relative(ch.path, from: targetPath).replaceAll(r'\', '/');
+              if (isIgnoredEntry(relPosix, ch.name, giPatterns, showHidden: false)) {
                 continue;
               }
-              if (checkAccess(ch.path, config) == null) {
-                candidates.add(ch.path);
+              if (ch.isDirectory) {
+                await walk(ch.path);
+              } else {
+                if (globFilter != null &&
+                    globFilter.isNotEmpty &&
+                    !wildcardMatch(ch.name, globFilter)) {
+                  continue;
+                }
+                if (checkAccess(ch.path, config) == null) {
+                  candidates.add(ch.path);
+                }
               }
             }
           }
-        }
 
-        await walk(targetPath);
+          await walk(targetPath);
+          scanStopReason = budget.stopReason;
+        }
       }
 
       final changedReports = <String>[];
@@ -1444,7 +1980,13 @@ void registerFileTools(
       }
 
       if (changedReports.isEmpty) {
+        if (scanStopReason != null) {
+          return "No occurrences of '$pattern' found before stopping ($scanStopReason). Narrow the target path.";
+        }
         return "No occurrences of '$pattern' found in $targetPath.";
+      }
+      if (scanStopReason != null) {
+        changedReports.add('[Stopped file discovery early: $scanStopReason]');
       }
       final prefix = dryRun ? '[DRY RUN] ' : '';
       return '${prefix}Updated ${changedReports.length} file(s):\n${changedReports.join('\n')}';

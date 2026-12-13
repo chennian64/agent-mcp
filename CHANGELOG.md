@@ -1,5 +1,61 @@
 # Changelog
 
+## [v3.5.12] — Worker-Isolate FS Architecture & Anti-Freeze Hardening
+
+### 中文更新说明
+
+- **文件系统遍历与高开销 IO 全面下沉至后台 Worker Isolate（彻底根治大目录卡死）**：
+  - **`list_dir` / `glob_files` / `search_text`（纯 Dart 回退）/ `replace_text`**：桌面及原生平台通过不可变权限快照 `_FsAccessSnapshot` 将整棵递归遍历放入单次 `Isolate.run(...)` 后台执行，彻底解放主 Isolate 的 HTTP 服务（`/health`、`/mcp`、Dashboard）与 Flutter UI；新增统一遍历预算 `_FsWalkBudget`（15 秒超时、50,000 条目、5,000 目录安全上限），超限时优雅截断并给出原因；`glob_files`/`replace_text` 跳过无意义的 `lengthSync()`，`list_dir` 仅对最终输出的文件按需 stat；Android Shizuku/Root 桥接路径同步补齐预算与事件循环让出。
+  - **底层 `PrivFs` 原语异步化 / Isolate 隔离**：`PrivFs.stat` 改为真异步 `FileSystemEntity.type` + `FileStat.stat`；`PrivFs.listDir`、大文件（≥128 KB）的 `PrivFs.readText` 编码解码以及原生 `PrivFs.delete` / `move` / `copy`（含递归目录复制）全部迁入 `Isolate.run(...)`。
+  - **存储统计与清理异步化**：新增 `getStorageStatsAsync()` / `cleanStorageAsync()` 并在 `/storage`、`/storage/clean` 与控制台后端全面启用，避免大缓存目录扫描阻塞主线程。
+
+### English Release Notes
+
+- **Worker-Isolate Filesystem Traversal & Anti-Freeze Hardening**:
+  - **Single-Isolate Recursive FS Tools**: Offloaded `list_dir`, `glob_files`, `search_text` (pure-Dart fallback), and `replace_text` recursive walks into a single `Isolate.run(...)` worker using an immutable `_FsAccessSnapshot` and `_FsWalkBudget` (15s timeout, 50k entries, 5k dirs safety caps), keeping the main HTTP server and Flutter UI responsive even during massive NTFS traversals.
+  - **Async & Offloaded `PrivFs` Primitives**: Converted `PrivFs.stat` to true async I/O and offloaded `PrivFs.listDir`, large-file `PrivFs.readText` decoding (≥128 KB), and native `PrivFs.delete`/`move`/`copy` into `Isolate.run(...)`.
+  - **Non-Blocking Storage Stats & Cleanup**: Added `getStorageStatsAsync()` / `cleanStorageAsync()` and wired `/storage`, `/storage/clean`, and `ConsoleBackendIo` to avoid synchronous recursive walks on the main isolate.
+
+## [v3.5.11] — Web MCP Icon & CORP Compliance, Compact `tools/list`, Strict `S256` PKCE & About Page Layout Fix
+
+### 中文更新说明
+
+- **Web 端 MCP 图标与协议载荷大幅优化**：
+  - **同源 HTTPS PNG 优先（`54 KB → <1 KB`）**：在公网 `https://` 域名下，`serverInfo.icons` 与 `/.well-known/mcp.json` 优先返回同源 HTTPS PNG/SVG 链接（`icon-128.png` → `icon-192.png` → `icon.png` → `icon.svg`），适配 Gemini / ChatGPT 等 Web 宿主端图片代理与 CSP 策略；本地 `localhost`/stdio 仍保留轻量 `data:` 兜底。
+  - **`tools/list` 瘦身（省去 ~160 KB 重复 Base64）**：工具列表不再把 7KB Base64 图标重复粘贴到全部 22 个内置工具上，公网模式仅附 1 条同源 `icon-48.png` 短链，本地模式直接继承 `serverInfo.icons`。
+  - **补齐浏览器跨源资源头与 OAuth 2.1 规范**：统一为 CORS 响应追加 `Cross-Origin-Resource-Policy: cross-origin`；OAuth 元数据 `code_challenge_methods_supported` 收敛为规范要求的 `['S256']`。
+- **修复「关于与更新」页窄窗文字挤压成竖排的问题**：
+  - 按右侧按钮数量动态抬高上下折叠阈值（4 按钮 `< 860px`、3 按钮 `< 720px` 自动换行），并在宽屏单行模式下限制按钮区最大宽度（`52%`），彻底杜绝任何窗宽下应用名称与副标题被挤成一列字。
+
+### English Release Notes
+
+- **Web MCP Icon, CORP & Handshake Payload Optimization**:
+  - **Same-Origin HTTPS PNG First (`54 KB → <1 KB`)**: Over public `https://` origins, `serverInfo.icons` and `/.well-known/mcp.json` now prioritize compact same-origin HTTPS PNG/SVG URLs (`icon-128.png`, `icon-192.png`, `icon.png`, `icon.svg`) for Web client CSP/image-proxy compatibility, retaining compact `data:` URIs only for `localhost`/stdio.
+  - **Slim `tools/list` (~160 KB Saved)**: Stopped repeating 7KB Base64 icons across all 22 tools; HTTPS hosts emit a single lightweight `/icon-48.png` URL and local hosts inherit `serverInfo.icons`.
+  - **CORP Header & Strict OAuth 2.1 PKCE**: Added `Cross-Origin-Resource-Policy: cross-origin` to `_withCors` responses and narrowed `code_challenge_methods_supported` to `['S256']`.
+- **Fix About & Update Header Text Squeezing**:
+  - Dynamically raise the stacked-layout breakpoint based on visible action button count (`< 860px` for 4 buttons, `< 720px` for 3) and cap the single-row action bar to `52%` width so the title and subtitle never collapse into a narrow vertical column.
+
+## [v3.5.10] — Desktop Anti-Freeze Hardening (Bounded Activity Payloads, Async File IO, Strict Win32 Job Guard & SSE Resilience)
+
+### 中文更新说明
+
+- **彻底根治大 Payload 与并发调用场景下的桌面端 UI 假死 / 卡死**：
+  - **事件总线与活动日志参数裁剪**：新增 `truncateArgsForEvent()`，对进入 `StructuredEventBus` 的工具参数进行上限裁剪（单字符串默认 1200 字符预览 + 总行数/总字符数标注），彻底杜绝 45KB+ `create_file` 原文重复塞入内存历史与全量搜索索引；桌面端事件合批节流放宽至 `150ms`。
+  - **活动详情面板懒加载与缓存**：右侧分屏详情面板改为仅在切换到 `Raw JSON` 标签页时才惰性格式化 JSON；代码预览区（`_StructuredCodeSheet`）语法高亮阈值调整为 8000 字符并缓存 `TextSpan`，同时对超长预览增加 240 行渲染上限，避免主线程布局/光栅化卡顿。
+  - **主 Isolate 同步 IO 异步化与大 JSON 后台解析**：将 `PrivFs.readBytes`、`PrivFs.writeBytes` 改为全异步读写（去掉阻塞 NTFS/Defender 的同步 `writeAsBytesSync(..., flush: true)`），`McpLogger` 改用缓冲 `IOSink` 异步落盘；超过 16KB 的 JSON-RPC 请求体自动通过 `Isolate.run` 在后台解析。
+  - **Windows 子进程树严格托管与管道合批**：`Win32ProcessJobGuard` 移除 `BREAKAWAY_OK`（改为纯 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`），防止 `cmd.exe -> python.exe` 等孙进程逃逸成为孤儿进程；`ProcessManager` 对 `stdout/stderr` 管道增加 `50ms` 字节合批与单行 `4KB` 截断，避免高频日志流抢占主线程。
+  - **HTTP / SSE 长连接兜底**：为 `HttpServer` 统一设置 `65s` `idleTimeout`，限制历史 SSE 最大并发会话数并淘汰最旧连接，为所有 SSE 心跳与事件推送增加异常保护。
+
+### English Release Notes
+
+- **Eliminate Desktop UI Freezes Under Large Payloads & Concurrent Tool Calls**:
+  - **Bounded Activity Event Payloads**: Added `truncateArgsForEvent()` so `StructuredEventBus` stores compact previews instead of full 45KB+ `create_file` bodies; widened UI event batching to `150ms` and capped search-blob indexing size.
+  - **Lazy Inspector JSON & Cached Syntax Highlighting**: Raw JSON pretty-printing now runs lazily only when the `Raw JSON` tab is active; `_StructuredCodeSheet` caches syntax-highlighted `TextSpan`s, lowers regex highlighting threshold to 8,000 chars, and caps preview lines to 240.
+  - **Async File IO & Background JSON Decoding**: Replaced synchronous `readAsBytesSync`/`writeAsBytesSync(flush: true)` in `PrivFs` with async IO, switched `McpLogger` file output to buffered `IOSink`, and offloaded >16KB JSON-RPC `jsonDecode` to `Isolate.run`.
+  - **Strict Win32 Job Guard & 50ms Pipe Coalescing**: Removed `BREAKAWAY_OK` from `Win32ProcessJobGuard` (`0x2000` pure `KILL_ON_JOB_CLOSE`) to stop orphan child trees, and added 50ms `BytesBuilder` coalescing + 4KB line cap on `ProcessManager` streams.
+  - **HTTP/SSE Resilience**: Added `65s` `idleTimeout`, capped concurrent legacy SSE sessions (`32`), and guarded all SSE sink writes against closed-stream errors.
+
 ## [v3.5.9] — Android Root-Free Shizuku/Root Tunnel Execution (`playitd` & `cloudflared` `/data/local/tmp` Auto-Staging)
 
 ### 中文更新说明

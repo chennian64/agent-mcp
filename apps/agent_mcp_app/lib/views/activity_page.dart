@@ -873,15 +873,16 @@ class _DockedInspectorPaneState extends State<_DockedInspectorPane> {
       _ => c.muted,
     };
 
-    final rawJsonStr = const JsonEncoder.withIndent('  ').convert({
-      'tool': toolRaw,
-      'status': status,
-      if (ms != null) 'latency_ms': ms,
-      if (source.isNotEmpty) 'source': source,
-      if (tsFull.isNotEmpty) 'timestamp': tsFull,
-      if (argsMap != null) 'arguments': argsMap,
-      if (resultStr.isNotEmpty) 'result': resultStr,
-    });
+    String buildRawJson() => const JsonEncoder.withIndent('  ').convert({
+          'tool': toolRaw,
+          'status': status,
+          if (ms != null) 'latency_ms': ms,
+          if (source.isNotEmpty) 'source': source,
+          if (tsFull.isNotEmpty) 'timestamp': tsFull,
+          if (argsMap != null) 'arguments': argsMap,
+          if (resultStr.isNotEmpty) 'result': resultStr,
+        });
+    final rawJsonStr = _tab == 'json' ? buildRawJson() : '';
 
     return PrismCard(
       radius: 12,
@@ -3176,6 +3177,10 @@ class _StructuredCodeSheet extends StatefulWidget {
 
 class _StructuredCodeSheetState extends State<_StructuredCodeSheet> {
   bool _softWrap = false;
+  static const int _maxPreviewLines = 240;
+  String? _cachedSpanSrc;
+  bool? _cachedSpanDark;
+  TextSpan? _cachedSyntaxSpan;
 
   static final RegExp _tokenRegex = RegExp(
     r'(//[^\n]*|#[^\n]*)'
@@ -3186,9 +3191,18 @@ class _StructuredCodeSheetState extends State<_StructuredCodeSheet> {
   );
 
   TextSpan _buildSyntaxSpan(PrismPalette c, String src) {
+    if (_cachedSyntaxSpan != null &&
+        _cachedSpanSrc == src &&
+        _cachedSpanDark == c.isDark) {
+      return _cachedSyntaxSpan!;
+    }
     final baseStyle = monoStyle(c, size: 11.8, height: 1.62, color: c.termFg);
-    if (src.isEmpty || src.length > 48000) {
-      return TextSpan(text: src, style: baseStyle);
+    if (src.isEmpty || src.length > 8000) {
+      final plain = TextSpan(text: src, style: baseStyle);
+      _cachedSpanSrc = src;
+      _cachedSpanDark = c.isDark;
+      _cachedSyntaxSpan = plain;
+      return plain;
     }
     final commentCol = c.meta;
     final stringCol =
@@ -3231,14 +3245,27 @@ class _StructuredCodeSheetState extends State<_StructuredCodeSheet> {
     if (cursor < src.length) {
       spans.add(TextSpan(text: src.substring(cursor)));
     }
-    return TextSpan(style: baseStyle, children: spans);
+    final result = TextSpan(style: baseStyle, children: spans);
+    _cachedSpanSrc = src;
+    _cachedSpanDark = c.isDark;
+    _cachedSyntaxSpan = result;
+    return result;
   }
 
   @override
   Widget build(BuildContext context) {
     final c = widget.palette;
-    final cleanText = widget.text.replaceAll('\r\n', '\n');
-    final lines = cleanText.isEmpty ? const <String>[''] : cleanText.split('\n');
+    final rawCleanText = widget.text.replaceAll('\r\n', '\n');
+    final allLines =
+        rawCleanText.isEmpty ? const <String>[''] : rawCleanText.split('\n');
+    final isLineTruncated = allLines.length > _maxPreviewLines;
+    final lines = isLineTruncated
+        ? [
+            ...allLines.take(_maxPreviewLines),
+            '… (已省略 ${allLines.length - _maxPreviewLines} 行以保持界面流畅，点击右上角复制完整内容)',
+          ]
+        : allLines;
+    final cleanText = isLineTruncated ? lines.join('\n') : rawCleanText;
     final isDiff = cleanText.contains('\n@@ ') ||
         cleanText.startsWith('@@ ') ||
         cleanText.contains('\n--- a/') ||

@@ -2506,4 +2506,47 @@ void main() {
       await srv.close(force: true);
     }
   });
+
+  test('v3.5.10 anti-freeze: truncateArgsForEvent caps large payloads & ManagedProcess caps long lines', () {
+    final hugeContent = List.generate(800, (i) => 'line_$i: ${'x' * 50}').join('\n');
+    final truncated = truncateArgsForEvent(
+      redactArgs({
+        'path': 'D:/demo/app.dart',
+        'content': hugeContent,
+        'api_key': 'secret-token-123',
+        'items': List.generate(50, (i) => 'item_$i'),
+      }),
+    );
+    expect(truncated['api_key'], equals('***'));
+    final contentPreview = truncated['content'] as String;
+    expect(contentPreview.length, lessThan(1400));
+    expect(contentPreview, contains('truncated for activity feed'));
+    final items = truncated['items'] as List;
+    expect(items.length, equals(31));
+
+    final mp = ManagedProcess(
+      processId: 'test01',
+      command: 'echo test',
+      cwd: '.',
+      proc: null,
+      pid: 1234,
+      startedAt: DateTime.now(),
+    );
+    mp.appendChunk('${'A' * 6000}\nshort_line\n');
+    expect(mp.lines.length, equals(2));
+    expect(mp.lines.first.length, lessThan(4200));
+    expect(mp.lines.first, contains('line truncated'));
+    expect(mp.lines.last, equals('short_line'));
+
+    // Verify HTTPS icons lead with same-origin HTTPS PNGs (compact <1KB) and
+    // compact tool icons avoid repeating 7KB base64 across 22 tools.
+    final httpsIcons = buildMcpServerIcons(baseUrl: 'https://mcp.example.com');
+    expect(httpsIcons.first['src'], equals('https://mcp.example.com/icon-128.png'));
+    expect(jsonEncode(httpsIcons).length, lessThan(600));
+    final httpsToolIcons = buildMcpServerIcons(baseUrl: 'https://mcp.example.com', compact: true);
+    expect(httpsToolIcons.length, equals(1));
+    expect(httpsToolIcons.first['src'], equals('https://mcp.example.com/icon-48.png'));
+    final localToolIcons = buildMcpServerIcons(baseUrl: 'http://127.0.0.1:8778', compact: true);
+    expect(localToolIcons, isEmpty);
+  });
 }

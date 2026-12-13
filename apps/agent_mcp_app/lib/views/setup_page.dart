@@ -832,7 +832,10 @@ class _ServiceSetupPageState extends State<ServiceSetupPage>
           ),
           child: LayoutBuilder(
             builder: (ctx, box) {
-              final isNarrow = box.maxWidth < 700;
+              final actionCount = 2 +
+                  (widget.onOpenOnboardingWizard != null ? 1 : 0) +
+                  (latest != null && matchedChannels.isNotEmpty ? 1 : 0);
+              final isNarrow = box.maxWidth < (actionCount >= 4 ? 860 : 720);
               final badge = Stack(
                 clipBehavior: Clip.none,
                 children: [
@@ -978,15 +981,16 @@ class _ServiceSetupPageState extends State<ServiceSetupPage>
                 );
               }
               return Row(
+                crossAxisAlignment: CrossAxisAlignment.center,
                 children: [
                   badge,
                   const SizedBox(width: 16),
                   metaCol,
                   const SizedBox(width: 14),
-                  // Cap the action cluster so the brand/version column can never
-                  // be squeezed down to a one-character-wide sliver.
                   ConstrainedBox(
-                    constraints: BoxConstraints(maxWidth: box.maxWidth * 0.6),
+                    constraints: BoxConstraints(
+                      maxWidth: box.maxWidth * 0.52,
+                    ),
                     child: actionsWrap,
                   ),
                 ],

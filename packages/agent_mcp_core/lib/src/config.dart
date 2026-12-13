@@ -1,6 +1,7 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
+import 'dart:isolate';
 import 'dart:math';
 
 import 'package:path/path.dart' as p;
@@ -1274,6 +1275,103 @@ Map<String, dynamic> getStorageStats() {
     'cache': _dirStats(s.cacheDir),
     'logs': _dirStats(s.logsDir),
   };
+}
+
+Future<Map<String, dynamic>> getStorageStatsAsync() {
+  final s = StoragePaths.instance..ensureLayout();
+  final cfgPath = s.configDir.path;
+  final dataPath = s.dataDir.path;
+  final cachePath = s.cacheDir.path;
+  final logsPath = s.logsDir.path;
+  return Isolate.run(() => {
+        'config': _dirStats(Directory(cfgPath)),
+        'data': _dirStats(Directory(dataPath)),
+        'cache': _dirStats(Directory(cachePath)),
+        'logs': _dirStats(Directory(logsPath)),
+      });
+}
+
+Future<Map<String, dynamic>> cleanStorageAsync(String target) {
+  final s = StoragePaths.instance..ensureLayout();
+  final cachePath = s.cacheDir.path;
+  final logsPath = s.logsDir.path;
+  final winPath = s.windowStateFile.path;
+  final oauthPath = s.oauthStateFile.path;
+  return Isolate.run(() {
+    var removed = 0;
+    if (target == 'cache') {
+      final dir = Directory(cachePath);
+      if (dir.existsSync()) {
+        for (final item in dir.listSync(followLinks: false)) {
+          try {
+            item.deleteSync(recursive: true);
+            removed++;
+          } catch (_) {}
+        }
+      }
+      return {
+        'ok': true,
+        'target': target,
+        'removed': removed,
+        'message': '缓存已清理',
+      };
+    }
+    if (target == 'logs') {
+      final dir = Directory(logsPath);
+      if (dir.existsSync()) {
+        for (final f in dir.listSync(recursive: true, followLinks: false)) {
+          if (f is File) {
+            try {
+              f.deleteSync();
+              removed++;
+            } catch (_) {}
+          }
+        }
+      }
+      return {
+        'ok': true,
+        'target': target,
+        'removed': removed,
+        'message': '已清理 $removed 个日志文件',
+      };
+    }
+    if (target == 'window') {
+      final f = File(winPath);
+      if (f.existsSync()) {
+        try {
+          f.deleteSync();
+          removed = 1;
+        } catch (_) {}
+      }
+      return {
+        'ok': true,
+        'target': target,
+        'removed': removed,
+        'message': '窗口位置与尺寸已重置，下次启动生效',
+      };
+    }
+    if (target == 'oauth') {
+      final f = File(oauthPath);
+      if (f.existsSync()) {
+        try {
+          f.deleteSync();
+          removed = 1;
+        } catch (_) {}
+      }
+      return {
+        'ok': true,
+        'target': target,
+        'removed': removed,
+        'message': 'OAuth 授权状态已重置',
+      };
+    }
+    return {
+      'ok': false,
+      'target': target,
+      'removed': 0,
+      'message': '未知清理目标: $target',
+    };
+  });
 }
 
 Map<String, dynamic> cleanStorage(String target) {
