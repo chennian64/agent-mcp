@@ -1385,10 +1385,8 @@ class _SubMcpModalDialogState extends State<_SubMcpModalDialog> {
                     const SizedBox(width: 8),
                   ],
                   PrismButton(
-                    label: '',
+                    label: '关闭',
                     compact: true,
-                    variant: PrismBtnVariant.ghost,
-                    leading: const Icon(Icons.close_rounded, size: 17),
                     onPressed: () => Navigator.of(context).pop(false),
                   ),
                 ],
@@ -2347,10 +2345,8 @@ class _SubMcpPlaygroundDialogState extends State<_SubMcpPlaygroundDialog> {
                   ),
                   const SizedBox(width: 8),
                   PrismButton(
-                    label: '',
+                    label: '关闭',
                     compact: true,
-                    variant: PrismBtnVariant.ghost,
-                    leading: const Icon(Icons.close_rounded, size: 18),
                     onPressed: () => Navigator.of(context).pop(),
                   ),
                 ],

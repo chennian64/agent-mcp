@@ -1337,10 +1337,8 @@ class _CreateExposureDialogState extends State<_CreateExposureDialog> {
                     ),
                   ),
                   PrismButton(
-                    label: '',
+                    label: '关闭',
                     compact: true,
-                    variant: PrismBtnVariant.ghost,
-                    leading: const Icon(Icons.close_rounded, size: 18),
                     onPressed: _submitting
                         ? null
                         : () => Navigator.of(context).pop(),

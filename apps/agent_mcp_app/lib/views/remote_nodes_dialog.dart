@@ -268,10 +268,8 @@ class _RemoteNodesDialogState extends State<_RemoteNodesDialog> {
                       onPressed: _probingAll ? null : _probeAllNodes,
                     ),
                     PrismButton(
-                      label: '',
+                      label: '关闭',
                       compact: true,
-                      variant: PrismBtnVariant.ghost,
-                      leading: const Icon(Icons.close_rounded, size: 18),
                       onPressed: () => Navigator.of(context).pop(),
                     ),
                   ],

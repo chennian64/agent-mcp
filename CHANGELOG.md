@@ -1,5 +1,23 @@
 # Changelog
 
+## [v3.5.14] — Dialog Close Button Unification, Caption Guard & /health Latency Readout
+
+### 中文更新说明
+
+- **弹窗右上角关闭按钮全面统一**：
+  - 将更新弹窗（`update_dialog.dart`）、结构化编辑器（`prism_structured_editors.dart`）、外网暴露页（`exposure_page.dart`）、远端节点弹窗（`remote_nodes_dialog.dart`）及子 MCP 管理页（`sub_mcp_page.dart`）右上角不一致的关闭按钮统一为白底描边圆角胶囊 `PrismButton(label: '关闭', compact: true)`，与 `主入口 · 连接信息` 弹窗保持一致；保留底部操作栏原有逻辑。
+  - 为 `PrismWindowCaptionButton` 增加 `minHeight: 32` 防御性高度约束（`prism_theme.dart`），避免悬停态被异常压扁裁切为窄红条并遮挡下方 `Tooltip`。
+- **`/health` 连通性探测显示实时延迟（ms）**：
+  - 在连接信息弹窗（`profile_dialogs.dart`）的 `HTTP 200` 状态胶囊中同步展示响应延迟（`✓ HTTP 200 · <N> ms`，等宽字体）；常规为绿色，超过 `800 ms` 自动切换为琥珀色提示。
+
+### English Release Notes
+
+- **Unified Dialog Close Buttons & Caption Button Guard**:
+  - Standardized inconsistent top-right dialog close buttons across `update_dialog.dart`, `prism_structured_editors.dart`, `exposure_page.dart`, `remote_nodes_dialog.dart`, and `sub_mcp_page.dart` to the outlined pill `PrismButton(label: '关闭', compact: true)`, matching the connection info dialog while keeping bottom action bars unchanged.
+  - Added a defensive `minHeight: 32` constraint to `PrismWindowCaptionButton` (`prism_theme.dart`) to prevent hover-state vertical collapse and clipping over its tooltip.
+- **Inline `/health` Probe Latency Readout (ms)**:
+  - Updated the `HTTP 200` status pill in `profile_dialogs.dart` to show probe RTT (`✓ HTTP 200 · <N> ms`, monospace), switching from green to amber above `800 ms`.
+
 ## [v3.5.13] — Cloudflared Auto-Restart, Persistent QUIC-to-HTTP/2 Fallback & SSE Keep-Alive Hardening
 
 ### 中文更新说明
