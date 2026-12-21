@@ -1,5 +1,23 @@
 # Changelog
 
+## [v3.5.13] — Cloudflared Auto-Restart, Persistent QUIC-to-HTTP/2 Fallback & SSE Keep-Alive Hardening
+
+### 中文更新说明
+
+- **Cloudflared 隧道稳定性与自愈增强**：
+  - **异常退出指数退避自动重启**：为 `cloudflared` 子进程 `proc.exitCode` 增加自动重连机制（仅当 `!tp.stopped`），退避序列 `2s / 4s / 8s / 16s / 32s`（上限 `60s`），成功注册边缘节点后自动重置计数，主动停止时清理待执行定时器。
+  - **修复 `edgeRegistered == true` 后忽略持续 QUIC 超时的问题**：新增 60 秒滑窗 `QuicTimeoutFallbackTracker`（阈值 3 次）。`auto` 模式下忽略偶发 1–2 次警告，但一旦持续超时即自动切换至 `http2` TCP 重连；保留 `auto` / `http2` / `quic` 三档协议可选。
+- **Streamable HTTP SSE 保活加固**：
+  - 在 `GET /mcp` 响应头补齐 `'connection': 'keep-alive'` 与 `'x-accel-buffering': 'no'`，与 `/sse` 保持一致，避免反向代理/中间层缓存或掐断心跳。
+
+### English Release Notes
+
+- **Cloudflared Tunnel Reliability & Auto-Healing**:
+  - **Exponential Backoff Auto-Restart**: Automatically restarts unexpectedly exited `cloudflared` subprocesses (only when `!tp.stopped`) with `2s / 4s / 8s / 16s / 32s` backoff capped at `60s`, resetting attempts upon edge registration and cancelling timers on manual stop.
+  - **Persistent Post-Registration QUIC Fallback**: Added a 60s sliding-window `QuicTimeoutFallbackTracker` (threshold 3) so `auto` mode ignores transient QUIC warnings after `edgeRegistered == true` while falling back to `http2` on persistent dial timeouts. Keeps `auto` / `http2` / `quic` selectable.
+- **Streamable HTTP SSE Keep-Alive Hardening**:
+  - Added `'connection': 'keep-alive'` and `'x-accel-buffering': 'no'` headers to `GET /mcp` responses to match `/sse` and prevent intermediary buffering/drops.
+
 ## [v3.5.12] — Worker-Isolate FS Architecture & Anti-Freeze Hardening
 
 ### 中文更新说明

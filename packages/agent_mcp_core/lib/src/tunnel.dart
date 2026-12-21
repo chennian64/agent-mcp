@@ -47,6 +47,36 @@ void resetCloudflaredProtocolCacheForTesting() {
   _cachedFakeIpAt = null;
 }
 
+/// Computes exponential backoff delay for restarting an unexpectedly exited
+/// `cloudflared` subprocess (2s, 4s, 8s, 16s, 32s, capped at 60s).
+Duration computeCloudflaredBackoffDelay(int attempt) {
+  final safeAttempt = attempt < 0 ? 0 : (attempt > 5 ? 5 : attempt);
+  final seconds = min(60, 2 << safeAttempt);
+  return Duration(seconds: seconds);
+}
+
+/// Tracks QUIC dial timeout events within a sliding time window so that
+/// transient warnings after an edge connection is registered are ignored,
+/// while persistent timeouts trigger an `auto` -> `http2` fallback switch.
+class QuicTimeoutFallbackTracker {
+  final int threshold;
+  final Duration window;
+  final List<DateTime> _events = [];
+
+  QuicTimeoutFallbackTracker({
+    this.threshold = 3,
+    this.window = const Duration(seconds: 60),
+  });
+
+  bool recordTimeout(DateTime now) {
+    _events.removeWhere((t) => now.difference(t) > window);
+    _events.add(now);
+    return _events.length >= threshold;
+  }
+
+  void reset() => _events.clear();
+}
+
 /// Determines whether `cloudflared` should launch directly with
 /// `--protocol http2 --edge-ip-version 4` to avoid QUIC UDP `:7844` timeouts
 /// under Clash/Mihomo Fake-IP TUN adapters or UDP-blocked networks.
@@ -242,6 +272,7 @@ class _TunnelProc {
   String error = '';
   bool stopped = false;
   bool exited = false;
+  final QuicTimeoutFallbackTracker quicTimeouts = QuicTimeoutFallbackTracker();
   final List<String> lastLines = [];
 
   _TunnelProc({
@@ -259,6 +290,8 @@ class TunnelManager {
   }
 
   final Map<String, _TunnelProc> _procs = {};
+  final Map<String, int> _restartAttempts = {};
+  final Map<String, Timer> _restartTimers = {};
 
   bool _dlActive = false;
   bool _dlPaused = false;
@@ -680,8 +713,9 @@ class TunnelManager {
 
   Future<Map<String, dynamic>> startTunnel(
     Map<String, dynamic> profile,
-    int localPort,
-  ) async {
+    int localPort, {
+    bool isAutoRetry = false,
+  }) async {
     final pid = (profile['id'] ?? 'default').toString();
     final mode = (profile['tunnel_mode'] ?? 'none').toString().toLowerCase();
     if (mode == 'playit') {
@@ -699,7 +733,9 @@ class TunnelManager {
       return {'ok': false, 'error': '未检测到 cloudflared，请先下载安装。'};
     }
 
+    final savedAttempt = isAutoRetry ? (_restartAttempts[pid] ?? 0) : 0;
     await stopTunnel(pid);
+    _restartAttempts[pid] = savedAttempt;
 
     final reqProto =
         (profile['tunnel_protocol'] ?? 'auto').toString().trim().toLowerCase();
@@ -767,6 +803,8 @@ class TunnelManager {
             line.contains('Connection registered')) {
           tp.edgeRegistered = true;
           tp.connected = true;
+          tp.quicTimeouts.reset();
+          _restartAttempts[pid] = 0;
           if (tp.error.isNotEmpty) {
             tp.error = '';
           }
@@ -776,20 +814,23 @@ class TunnelManager {
         final isQuicDialTimeout = low.contains('failed to dial a quic connection') ||
             low.contains('failed to dial to edge with quic');
         if (isQuicDialTimeout) {
-          _learnedHttp2Required = true;
-          // Auto-heal: if running in default/auto QUIC mode and UDP :7844 is blocked
-          // (by TUN Fake-IP, ISP, or firewall), immediately relaunch in HTTP/2 TCP mode!
-          if (tp.protocol == 'auto' &&
-              !tp.edgeRegistered &&
-              !tp.stopped &&
-              !tp.autoSwitchingProtocol) {
-            tp.autoSwitchingProtocol = true;
-            tp.stopped = true;
-            tp.error = '';
-            final retryProfile = Map<String, dynamic>.from(profile)
-              ..['tunnel_protocol'] = 'http2';
-            unawaited(startTunnel(retryProfile, localPort));
-            return;
+          final persistentAfterEdge =
+              tp.edgeRegistered && tp.quicTimeouts.recordTimeout(DateTime.now());
+          if (!tp.edgeRegistered || persistentAfterEdge) {
+            _learnedHttp2Required = true;
+            // Auto-heal: if running in default/auto QUIC mode and UDP :7844 is blocked
+            // (initially or persistently after edge registration), relaunch in HTTP/2 TCP mode.
+            if (tp.protocol == 'auto' &&
+                !tp.stopped &&
+                !tp.autoSwitchingProtocol) {
+              tp.autoSwitchingProtocol = true;
+              tp.stopped = true;
+              tp.error = '';
+              final retryProfile = Map<String, dynamic>.from(profile)
+                ..['tunnel_protocol'] = 'http2';
+              unawaited(startTunnel(retryProfile, localPort, isAutoRetry: true));
+              return;
+            }
           }
           // Ignore transient QUIC warnings if an edge connection is already registered
           if (tp.edgeRegistered) {
@@ -817,11 +858,25 @@ class TunnelManager {
         proc.exitCode.then((rc) {
           tp.exited = true;
           tp.connected = false;
-          if (!tp.stopped && rc != 0 && tp.error.isEmpty) {
-            final hint = tp.lastLines.isNotEmpty ? tp.lastLines.last : '';
-            tp.error = hint.isNotEmpty
-                ? '$hint (code=$rc)'
-                : 'cloudflared 已退出 (code=$rc)';
+          if (!tp.stopped) {
+            if (rc != 0 && tp.error.isEmpty) {
+              final hint = tp.lastLines.isNotEmpty ? tp.lastLines.last : '';
+              tp.error = hint.isNotEmpty
+                  ? '$hint (code=$rc)'
+                  : 'cloudflared 已退出 (code=$rc)';
+            }
+            final attempt = _restartAttempts[pid] ?? 0;
+            final delay = computeCloudflaredBackoffDelay(attempt);
+            _restartAttempts[pid] = attempt + 1;
+            _restartTimers.remove(pid)?.cancel();
+            final restartProfile = Map<String, dynamic>.from(profile);
+            _restartTimers[pid] = Timer(delay, () {
+              _restartTimers.remove(pid);
+              if (tp.stopped || _procs[pid] != tp) return;
+              unawaited(
+                startTunnel(restartProfile, localPort, isAutoRetry: true),
+              );
+            });
           }
           _persistState();
         }),
@@ -841,6 +896,8 @@ class TunnelManager {
   }
 
   Future<void> _stopCloudflaredOnly(String profileId) async {
+    _restartTimers.remove(profileId)?.cancel();
+    _restartAttempts.remove(profileId);
     final tp = _procs.remove(profileId);
     if (tp != null) {
       tp.stopped = true;

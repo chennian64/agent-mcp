@@ -2190,6 +2190,44 @@ void main() {
       'tunnel_protocol': 'http2',
     });
     expect(norm['tunnel_protocol'], equals('http2'));
+
+    final normAuto = normalizeProfile({
+      'id': 'p-cf-auto',
+      'tunnel_mode': 'quick',
+      'tunnel_protocol': 'auto',
+    });
+    expect(normAuto['tunnel_protocol'], equals('auto'));
+
+    final normQuic = normalizeProfile({
+      'id': 'p-cf-quic',
+      'tunnel_mode': 'quick',
+      'tunnel_protocol': 'quic',
+    });
+    expect(normQuic['tunnel_protocol'], equals('quic'));
+
+    // Exponential backoff delay: 2s, 4s, 8s, 16s, 32s, capped at 60s
+    expect(computeCloudflaredBackoffDelay(0), equals(const Duration(seconds: 2)));
+    expect(computeCloudflaredBackoffDelay(1), equals(const Duration(seconds: 4)));
+    expect(computeCloudflaredBackoffDelay(2), equals(const Duration(seconds: 8)));
+    expect(computeCloudflaredBackoffDelay(3), equals(const Duration(seconds: 16)));
+    expect(computeCloudflaredBackoffDelay(4), equals(const Duration(seconds: 32)));
+    expect(computeCloudflaredBackoffDelay(5), equals(const Duration(seconds: 60)));
+    expect(computeCloudflaredBackoffDelay(99), equals(const Duration(seconds: 60)));
+
+    // QuicTimeoutFallbackTracker: ignores transient warnings, triggers on persistent timeouts in window
+    final tracker = QuicTimeoutFallbackTracker(
+      threshold: 3,
+      window: const Duration(seconds: 60),
+    );
+    final t0 = DateTime(2026, 12, 21, 10, 0, 0);
+    expect(tracker.recordTimeout(t0), isFalse);
+    expect(tracker.recordTimeout(t0.add(const Duration(seconds: 10))), isFalse);
+    expect(tracker.recordTimeout(t0.add(const Duration(seconds: 20))), isTrue);
+    tracker.reset();
+    expect(tracker.recordTimeout(t0.add(const Duration(seconds: 25))), isFalse);
+    expect(tracker.recordTimeout(t0.add(const Duration(seconds: 90))), isFalse);
+    expect(tracker.recordTimeout(t0.add(const Duration(seconds: 100))), isFalse);
+    expect(tracker.recordTimeout(t0.add(const Duration(seconds: 110))), isTrue);
   });
 
   test('Out-of-Band Binary Data Plane: PUT/POST raw + streaming multipart + pending single-file slot + chunked append + SHA-256/UndoStore + max_uploads + 3-layer MCP transfer_guide', () async {
