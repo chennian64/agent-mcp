@@ -1282,6 +1282,15 @@ Future<Map<String, dynamic>> probeRemoteHealth(String targetUrl) async {
 
 void saveUpdatedConfigMap(File configFile, Map<String, dynamic> patch) {
   final cur = loadSavedConfig(configFile);
+  final prevWorkDirs = <String>{};
+  if (cur['profiles'] is List) {
+    for (final p in cur['profiles'] as List) {
+      if (p is Map) {
+        final s = (p['work_dir'] ?? '').toString().trim();
+        if (s.isNotEmpty) prevWorkDirs.add(s);
+      }
+    }
+  }
   final body = Map<String, dynamic>.from(patch);
   final newPwd = body.remove('oauth_local_password')?.toString().trim();
   if (newPwd != null && newPwd.isNotEmpty) {
@@ -1367,6 +1376,33 @@ void saveUpdatedConfigMap(File configFile, Map<String, dynamic> patch) {
     if (profs.isNotEmpty) {
       syncProfilesDerivedFields(profs);
     }
+  }
+  // Remember previously used per-entry working directories for the UI dropdown.
+  if (cur['profiles'] is List) {
+    final hist = <String>[];
+    final prevHist = cur['work_dir_history'];
+    if (prevHist is List) {
+      for (final e in prevHist) {
+        final s = e.toString().trim();
+        if (s.isNotEmpty && !hist.contains(s)) hist.add(s);
+      }
+    }
+    final current = <String>[];
+    for (final p in cur['profiles'] as List) {
+      if (p is Map) {
+        final s = (p['work_dir'] ?? '').toString().trim();
+        if (s.isNotEmpty && !current.contains(s)) current.add(s);
+      }
+    }
+    final ordered = <String>[
+      ...current.where((d) => !prevWorkDirs.contains(d)),
+      ...current,
+    ];
+    for (final d in ordered.reversed) {
+      hist.remove(d);
+      hist.insert(0, d);
+    }
+    cur['work_dir_history'] = hist.take(20).toList();
   }
   if (body.containsKey('hosts') || body.containsKey('host')) {
     final normalizedHosts = parseBindHosts(

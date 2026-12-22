@@ -311,15 +311,6 @@ List<String> buildNgrokHttpArgs({
   return args;
 }
 
-String _yamlDoubleQuote(String value) {
-  final escaped = value
-      .replaceAll('\\', r'\\')
-      .replaceAll('"', r'\"')
-      .replaceAll('\r', '')
-      .replaceAll('\n', '');
-  return '"$escaped"';
-}
-
 ({String? liveUrl, String? error, bool unknownUrlFlag}) parseNgrokLogLine(
   String rawLine,
 ) {
@@ -460,6 +451,30 @@ class NgrokManager {
   static final NgrokManager instance = NgrokManager._();
   NgrokManager._();
 
+  static bool _legacyYmlScrubbed = false;
+
+  /// Old builds wrote `authtoken:` into data/ngrok/*.yml in plaintext. Those
+  /// files are regenerated on every tunnel start, so drop legacy copies that
+  /// still contain a token.
+  static void _scrubLegacyYmlFiles() {
+    if (_legacyYmlScrubbed) return;
+    _legacyYmlScrubbed = true;
+    try {
+      final dir = Directory(p.join(StoragePaths.instance.dataDir.path, 'ngrok'));
+      if (!dir.existsSync()) return;
+      for (final entity in dir.listSync()) {
+        if (entity is! File) continue;
+        final name = p.basename(entity.path).toLowerCase();
+        if (!name.endsWith('.yml') && !name.endsWith('.yaml')) continue;
+        try {
+          if (entity.readAsStringSync().contains('authtoken:')) {
+            entity.deleteSync();
+          }
+        } catch (_) {}
+      }
+    } catch (_) {}
+  }
+
   final Map<String, _NgrokProc> _procs = {};
   void Function()? onStateChanged;
 
@@ -486,6 +501,7 @@ class NgrokManager {
   Map<String, dynamic> getComponentStatus([
     List<Map<String, dynamic>>? profiles,
   ]) {
+    _scrubLegacyYmlFiles();
     final binary = findNgrok();
     final exe = Platform.isWindows ? 'ngrok.exe' : 'ngrok';
     final expectedLocal =
@@ -870,6 +886,7 @@ class NgrokManager {
     int localPort, {
     bool forceLegacyDomainFlag = false,
   }) async {
+    _scrubLegacyYmlFiles();
     final pid = (profile['id'] ?? 'default').toString();
     final binary = findNgrok();
     if (binary == null) {
@@ -901,8 +918,9 @@ class NgrokManager {
 
     if (token.isNotEmpty) {
       env = {'NGROK_AUTHTOKEN': token};
-      final yamlContent =
-          'version: "2"\nauthtoken: ${_yamlDoubleQuote(token)}\nweb_addr: false\n';
+      // Never persist the authtoken to disk: ngrok reads NGROK_AUTHTOKEN from
+      // the process environment; the staged config only disables the web UI.
+      const yamlContent = 'version: "2"\nweb_addr: false\n';
       if (Platform.isAndroid && !isAndroidDirectExecutablePath(binary.path)) {
         final key = sanitizeNgrokProfileKey(pid);
         final runDir = '/data/local/tmp/agent_mcp_run/ngrok_$key';

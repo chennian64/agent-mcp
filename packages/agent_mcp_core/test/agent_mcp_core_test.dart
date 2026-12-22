@@ -2664,4 +2664,127 @@ void main() {
       tmpDir.deleteSync(recursive: true);
     }
   });
+
+  test('per-entry work_dir sandbox, work_dir history, and encrypted ngrok_authtoken at rest', () async {
+    final cfgFile = StoragePaths.instance.defaultConfigFile;
+    final loopback = InternetAddress.loopbackIPv4.address;
+    final insideDir = Directory(p.join(sandboxDir.path, 'work_inside'))
+      ..createSync(recursive: true);
+    final outsideDir = Directory(p.join(sandboxDir.path, 'work_outside'))
+      ..createSync(recursive: true);
+    File(p.join(insideDir.path, 'inside.txt')).writeAsStringSync('inside-ok');
+    File(p.join(outsideDir.path, 'outside.txt')).writeAsStringSync('outside-secret');
+
+    saveUpdatedConfigMap(cfgFile, {
+      'server_name': 'workdir-mcp',
+      'transport': 'dual',
+      'host': loopback,
+      'port': 0,
+      'auth_mode': 'bearer',
+      'api_key': 'sk-global',
+      'allow_all_roots': true,
+      'roots': <String>[],
+      'profiles': [
+        {
+          'id': 'work-profile',
+          'name': '工作目录入口',
+          'enabled': true,
+          'transport': 'dual',
+          'auth_mode': 'bearer',
+          'api_key': 'sk-workdir-token',
+          'inherit_permissions': true,
+          'work_dir': insideDir.path,
+          'ngrok_authtoken': '2abc_plaintext_should_not_leak',
+        },
+      ],
+    });
+
+    // 1. ngrok token is encrypted on disk and transparently decrypted on load.
+    final rawText = cfgFile.readAsStringSync();
+    expect(rawText, isNot(contains('2abc_plaintext_should_not_leak')));
+    expect(rawText, contains('enc:v1:'));
+    final loaded = loadSavedConfig(cfgFile);
+    final loadedProf =
+        Map<String, dynamic>.from((loaded['profiles'] as List).first as Map);
+    expect(
+      loadedProf['ngrok_authtoken'],
+      equals('2abc_plaintext_should_not_leak'),
+    );
+    expect(loadedProf['work_dir'], equals(insideDir.path));
+
+    // 2. Legacy plaintext config is migrated to encrypted form on first load.
+    final legacy = jsonDecode(rawText) as Map<String, dynamic>;
+    final legacyProf =
+        Map<String, dynamic>.from((legacy['profiles'] as List).first as Map)
+          ..['ngrok_authtoken'] = '2abc_legacy_plaintext';
+    legacy['profiles'] = [legacyProf];
+    cfgFile.writeAsStringSync(jsonEncode(legacy));
+    final migrated = loadSavedConfig(cfgFile);
+    expect(
+      ((migrated['profiles'] as List).first as Map)['ngrok_authtoken'],
+      equals('2abc_legacy_plaintext'),
+    );
+    expect(cfgFile.readAsStringSync(), isNot(contains('2abc_legacy_plaintext')));
+
+    // 3. work_dir is the only accessible directory for that profile.
+    final cfg =
+        ServerConfig.fromSavedMap(loadSavedConfig(cfgFile), configFile: cfgFile)
+          ..port = 0;
+    final engine = McpServerEngine(cfg);
+    final server = await engine.serveHttp();
+    final authority = '${server.address.address}:${server.port}';
+
+    Future<String> callTool(String name, Map<String, dynamic> args) async {
+      final resp = await http.post(
+        Uri.http(authority, '/mcp'),
+        headers: {
+          'content-type': 'application/json',
+          'authorization': 'Bearer sk-workdir-token',
+        },
+        body: jsonEncode({
+          'jsonrpc': '2.0',
+          'id': 1,
+          'method': 'tools/call',
+          'params': {'name': name, 'arguments': args},
+        }),
+      );
+      expect(resp.statusCode, equals(200));
+      final body = jsonDecode(resp.body) as Map<String, dynamic>;
+      final result = body['result'] as Map<String, dynamic>;
+      return ((result['content'] as List).first as Map)['text'] as String;
+    }
+
+    try {
+      final insideRead = await callTool('read_file', {
+        'path': p.join(insideDir.path, 'inside.txt'),
+      });
+      expect(insideRead, contains('inside-ok'));
+
+      final outsideRead = await callTool('read_file', {
+        'path': p.join(outsideDir.path, 'outside.txt'),
+      });
+      expect(outsideRead, contains('does not match allowed root rules'));
+
+      final rootsJson = await callTool('list_roots', {});
+      final rootsMap = jsonDecode(rootsJson) as Map<String, dynamic>;
+      expect(rootsMap['work_dir'], equals(insideDir.path));
+      expect(rootsMap['allowed_roots'], equals([insideDir.path]));
+    } finally {
+      await server.close(force: true);
+    }
+
+    // 4. Saving a profile records its work_dir in the history dropdown list.
+    final savedProfile = Map<String, dynamic>.from(
+      (loadSavedConfig(cfgFile)['profiles'] as List).first as Map,
+    )..['work_dir'] = outsideDir.path;
+    saveUpdatedConfigMap(cfgFile, {
+      'profiles': [savedProfile],
+    });
+    final hist = ((loadSavedConfig(cfgFile)['work_dir_history'] as List?) ??
+            const [])
+        .map((e) => e.toString())
+        .toList();
+    expect(hist.first, equals(outsideDir.path));
+    expect(hist, contains(insideDir.path));
+  });
 }

@@ -133,6 +133,7 @@ class McpServerEngine {
                   : 'scoped',
           'allow_all_roots': policy.allowAllRoots,
           'allowed_roots': policy.effectiveRoots,
+          'work_dir': policy.workDir,
           'read_only': policy.readOnly,
           'allow_secrets': policy.allowSecrets,
           'allow_commands': policy.allowCommands,
@@ -1695,6 +1696,11 @@ class _LiveRoutingState {
   }
 
   AccessPolicy policyFromProfile(Map<String, dynamic> prof, String hostStr) {
+    // Per-entry working directory: when set it is the only directory MCP may
+    // read or modify for this profile, regardless of inherited permissions.
+    final rawWorkDir = (prof['work_dir'] ?? '').toString().trim();
+    final workDir = rawWorkDir.isEmpty ? '' : expandAndResolvePath(rawWorkDir);
+    final workDirRoots = workDir.isEmpty ? null : <String>[workDir];
     if (prof['inherit_permissions'] != false) {
       return AccessPolicy(
         profileId: (prof['id'] ?? 'default').toString(),
@@ -1703,12 +1709,13 @@ class _LiveRoutingState {
         readOnly: globalReadOnly,
         allowSecrets: globalAllowSecrets,
         relaxedCommandAnnotations: globalRelaxedCmd,
-        allowAllRoots: globalAllowAllRoots,
+        allowAllRoots: workDirRoots != null ? false : globalAllowAllRoots,
         allowCommands: globalAllowCommands,
         allowProcesses: globalAllowProcesses,
         allowExposures: globalAllowExposures,
         allowClipboardScreen: globalAllowClipboardScreen,
-        roots: globalRoots,
+        roots: workDirRoots ?? globalRoots,
+        workDir: workDir,
       );
     }
     final customRoots = ((prof['roots'] as List?) ?? const [])
@@ -1726,12 +1733,13 @@ class _LiveRoutingState {
       readOnly: prof['read_only'] == true,
       allowSecrets: prof['allow_secrets'] == true,
       relaxedCommandAnnotations: prof['relaxed_command_annotations'] == true,
-      allowAllRoots: pAllowAllRoots,
+      allowAllRoots: workDirRoots != null ? false : pAllowAllRoots,
       allowCommands: prof['allow_commands'] != false,
       allowProcesses: prof['allow_processes'] != false,
       allowExposures: prof['allow_exposures'] != false,
       allowClipboardScreen: prof['allow_clipboard_screen'] != false,
-      roots: customRoots,
+      roots: workDirRoots ?? customRoots,
+      workDir: workDir,
     );
   }
 

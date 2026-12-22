@@ -710,6 +710,7 @@ namespace Win32ModernPicker {
     [PreserveSig] int Show(IntPtr parent);
     void SetFileTypes(uint cFileTypes, IntPtr rgFilterSpec);
     void SetFileTypeIndex(uint iFileType);
+    void GetFileTypeIndex(out uint piFileType);
     void Advise(IntPtr pfde, out uint pdwCookie);
     void Unadvise(uint dwCookie);
     void SetOptions(uint fos);

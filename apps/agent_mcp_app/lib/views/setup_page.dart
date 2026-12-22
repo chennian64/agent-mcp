@@ -719,6 +719,11 @@ class _ServiceSetupPageState extends State<ServiceSetupPage>
         serverPort: portVal,
         ipOptions: ipOpts,
         boundHosts: curBoundHosts,
+        workDirHistory: ((widget.config['work_dir_history'] as List?) ??
+                const [])
+            .map((e) => e.toString())
+            .where((s) => s.trim().isNotEmpty)
+            .toList(),
       ),
     );
     if (edited == null) return;

@@ -16,6 +16,7 @@ class ProfileEditDialog extends StatefulWidget {
   final int serverPort;
   final List<HostIpOption> ipOptions;
   final List<String> boundHosts;
+  final List<String> workDirHistory;
 
   const ProfileEditDialog({
     super.key,
@@ -24,6 +25,7 @@ class ProfileEditDialog extends StatefulWidget {
     required this.serverPort,
     required this.ipOptions,
     required this.boundHosts,
+    this.workDirHistory = const [],
   });
 
   @override
@@ -39,6 +41,7 @@ class _ProfileEditDialogState extends State<ProfileEditDialog> {
   final _playitHostCtrl = TextEditingController();
   final _ngrokTokenCtrl = TextEditingController();
   final _ngrokDomainCtrl = TextEditingController();
+  final _workDirCtrl = TextEditingController();
   final _cidCtrl = TextEditingController();
   final _csecCtrl = TextEditingController();
   final _apiKeyCtrl = TextEditingController();
@@ -106,6 +109,7 @@ class _ProfileEditDialogState extends State<ProfileEditDialog> {
       _playitHostCtrl.text = (e['playit_hostname'] ?? '').toString();
       _ngrokTokenCtrl.text = (e['ngrok_authtoken'] ?? '').toString();
       _ngrokDomainCtrl.text = (e['ngrok_domain'] ?? '').toString();
+      _workDirCtrl.text = (e['work_dir'] ?? '').toString();
       _baseCtrl.text = (e['base_url'] ?? '').toString();
 
       final savedDirect = ((e['direct_ips'] as List?) ?? const [])
@@ -194,6 +198,7 @@ class _ProfileEditDialogState extends State<ProfileEditDialog> {
     _playitHostCtrl.dispose();
     _ngrokTokenCtrl.dispose();
     _ngrokDomainCtrl.dispose();
+    _workDirCtrl.dispose();
     _cidCtrl.dispose();
     _csecCtrl.dispose();
     _apiKeyCtrl.dispose();
@@ -231,6 +236,26 @@ class _ProfileEditDialogState extends State<ProfileEditDialog> {
     return _orderedSelectedIps
         .where((ip) => !widget.boundHosts.contains(ip))
         .toList();
+  }
+
+  List<String> get _workDirHistory {
+    final out = <String>[];
+    for (final d in widget.workDirHistory) {
+      final s = d.trim();
+      if (s.isNotEmpty && !out.contains(s)) out.add(s);
+    }
+    return out;
+  }
+
+  Future<void> _pickWorkDir() async {
+    final backend = widget.backend;
+    if (backend == null) return;
+    final picked = await backend.pickLocalSharePath(directory: true);
+    if (!mounted) return;
+    final dir = (picked ?? '').trim();
+    if (dir.isNotEmpty) {
+      setState(() => _workDirCtrl.text = dir);
+    }
   }
 
   List<String> get _previewDirectEndpoints {
@@ -311,6 +336,7 @@ class _ProfileEditDialogState extends State<ProfileEditDialog> {
         'playit_secret_path': widget.existing!['playit_secret_path'],
       'ngrok_authtoken': _ngrokTokenCtrl.text.trim(),
       'ngrok_domain': _ngrokDomainCtrl.text.trim(),
+      'work_dir': _workDirCtrl.text.trim(),
       'base_url': primaryBase,
       'base_urls': resolvedBases,
       'direct_ips': orderedIps,
@@ -1043,6 +1069,64 @@ class _ProfileEditDialogState extends State<ProfileEditDialog> {
                           child: PrismPasswordField(controller: _apiKeyCtrl),
                         ),
                       ),
+                      _ModalGridRow(
+                        label: '工作目录',
+                        trailing: Row(
+                          mainAxisSize: MainAxisSize.min,
+                          children: [
+                            if (_workDirHistory.isNotEmpty)
+                              PrismDropMenu<String>(
+                                value: _workDirHistory.contains(
+                                  _workDirCtrl.text.trim(),
+                                )
+                                    ? _workDirCtrl.text.trim()
+                                    : '',
+                                leadingIcon: Icons.history_rounded,
+                                prefixLabel: '历史',
+                                tooltip: '历史工作目录',
+                                minMenuWidth: 260,
+                                maxMenuWidth: 460,
+                                items: [
+                                  if (!_workDirHistory.contains(
+                                    _workDirCtrl.text.trim(),
+                                  ))
+                                    const PrismDropMenuItem<String>(
+                                      value: '',
+                                      label: '选择历史目录',
+                                      icon: Icons.history_rounded,
+                                    ),
+                                  for (final d in _workDirHistory)
+                                    PrismDropMenuItem<String>(
+                                      value: d,
+                                      label: d,
+                                      icon: Icons.folder_outlined,
+                                    ),
+                                ],
+                                onChanged: (v) {
+                                  if (v.isEmpty) return;
+                                  setState(() => _workDirCtrl.text = v);
+                                },
+                              ),
+                            if (widget.backend != null &&
+                                !widget.backend!.isAndroidPlatform) ...[
+                              const SizedBox(width: 8),
+                              PrismButton(
+                                label: '选择目录',
+                                compact: true,
+                                onPressed: _pickWorkDir,
+                              ),
+                            ],
+                          ],
+                        ),
+                        child: TextField(
+                          controller: _workDirCtrl,
+                          style: monoStyle(c, size: 12.5, color: c.ink),
+                          decoration: const InputDecoration(
+                            hintText: r'如 D:\Projects\my-app（仅允许 MCP 访问并修改该目录内文件）',
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 6),
                       Divider(color: c.hairline, height: 22),
                       PrismCheckToggle(
                         value: _inheritPerm,

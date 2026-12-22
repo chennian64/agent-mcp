@@ -6,6 +6,8 @@ import 'dart:math';
 
 import 'package:path/path.dart' as p;
 
+import 'secret_store.dart';
+
 /// Resolves runtime storage layout (`config/`, `data/`, `logs/`, `bin/`).
 /// Compatible with both source-tree execution and standalone `dart compile exe`.
 class StoragePaths {
@@ -279,6 +281,7 @@ class AccessPolicy {
   final bool allowExposures;
   final bool allowClipboardScreen;
   final List<String> roots;
+  final String workDir;
 
   const AccessPolicy({
     this.profileId = 'default',
@@ -293,6 +296,7 @@ class AccessPolicy {
     this.allowExposures = true,
     this.allowClipboardScreen = true,
     this.roots = const [],
+    this.workDir = '',
   }) : allowAllRoots = allowAllRoots ?? (roots.length == 0);
 
   List<String> get effectiveRoots => allowAllRoots ? const [] : roots;
@@ -939,6 +943,7 @@ Map<String, dynamic> normalizeProfile(
     'playit_secret_path': _nonEmptyOrNull(raw['playit_secret_path']),
     'ngrok_authtoken': _nonEmptyOrNull(raw['ngrok_authtoken']),
     'ngrok_domain': _nonEmptyOrNull(raw['ngrok_domain']),
+    'work_dir': _nonEmptyOrNull(raw['work_dir']),
     'inherit_permissions': raw['inherit_permissions'] == null
         ? true
         : raw['inherit_permissions'] == true,
@@ -1009,6 +1014,7 @@ List<Map<String, dynamic>> ensureProfilesInConfig(Map<String, dynamic> data) {
           'tunnel_token': idx == 0 ? data['tunnel_token'] : null,
           'ngrok_authtoken': idx == 0 ? data['ngrok_authtoken'] : null,
           'ngrok_domain': idx == 0 ? data['ngrok_domain'] : null,
+          'work_dir': idx == 0 ? data['work_dir'] : null,
           'tunnel_auto_start': data['tunnel_auto_start'] == null
               ? true
               : data['tunnel_auto_start'] == true,
@@ -1248,13 +1254,92 @@ bool _samePath(String a, String b) {
   return Platform.isWindows ? na.toLowerCase() == nb.toLowerCase() : na == nb;
 }
 
+String _secretKeyDir() => StoragePaths.instance.dataDir.path;
+
+Map<String, dynamic> _revealConfigSecrets(Map<String, dynamic> data) {
+  final keyDir = _secretKeyDir();
+  final out = Map<String, dynamic>.from(data);
+  final top = out['ngrok_authtoken'];
+  if (top is String && top.isNotEmpty) {
+    out['ngrok_authtoken'] = revealSecret(top, keyDir: keyDir);
+  }
+  final profs = out['profiles'];
+  if (profs is List) {
+    out['profiles'] = [
+      for (final item in profs)
+        if (item is Map)
+          () {
+            final m = Map<String, dynamic>.from(item);
+            final v = m['ngrok_authtoken'];
+            if (v is String && v.isNotEmpty) {
+              m['ngrok_authtoken'] = revealSecret(v, keyDir: keyDir);
+            }
+            return m;
+          }()
+        else
+          item,
+    ];
+  }
+  return out;
+}
+
+bool _hasPlaintextSecret(Map<String, dynamic> data) {
+  bool plain(dynamic v) =>
+      v is String && v.trim().isNotEmpty && !isProtectedSecret(v.trim());
+  if (plain(data['ngrok_authtoken'])) return true;
+  final profs = data['profiles'];
+  if (profs is List) {
+    for (final item in profs) {
+      if (item is Map && plain(item['ngrok_authtoken'])) return true;
+    }
+  }
+  return false;
+}
+
+Map<String, dynamic> _protectConfigSecrets(Map<String, dynamic> data) {
+  final keyDir = _secretKeyDir();
+  final out = Map<String, dynamic>.from(data);
+  final top = out['ngrok_authtoken'];
+  if (top is String && top.trim().isNotEmpty) {
+    out['ngrok_authtoken'] = protectSecret(top.trim(), keyDir: keyDir);
+  }
+  final profs = out['profiles'];
+  if (profs is List) {
+    out['profiles'] = [
+      for (final item in profs)
+        if (item is Map)
+          () {
+            final m = Map<String, dynamic>.from(item);
+            final v = m['ngrok_authtoken'];
+            if (v is String && v.trim().isNotEmpty) {
+              m['ngrok_authtoken'] = protectSecret(v.trim(), keyDir: keyDir);
+            }
+            return m;
+          }()
+        else
+          item,
+    ];
+  }
+  return out;
+}
+
 Map<String, dynamic> loadSavedConfig([File? configFile]) {
   final storage = StoragePaths.instance..ensureLayout();
   final file = configFile ?? storage.defaultConfigFile;
   if (!file.existsSync()) return <String, dynamic>{};
   try {
     final decoded = jsonDecode(file.readAsStringSync());
-    if (decoded is Map) return Map<String, dynamic>.from(decoded);
+    if (decoded is Map) {
+      final raw = Map<String, dynamic>.from(decoded);
+      final revealed = _revealConfigSecrets(raw);
+      if (_hasPlaintextSecret(raw)) {
+        // One-time migration: never keep ngrok tokens in plaintext on disk.
+        try {
+          saveConfigFile(file, revealed);
+        } catch (_) {}
+      }
+      return revealed;
+    }
   } catch (_) {}
   return <String, dynamic>{};
 }
@@ -1263,7 +1348,8 @@ void saveConfigFile(File configFile, Map<String, dynamic> data) {
   StoragePaths.instance.ensureLayout();
   configFile.parent.createSync(recursive: true);
   const encoder = JsonEncoder.withIndent('  ');
-  configFile.writeAsStringSync('${encoder.convert(data)}\n', flush: true);
+  final out = _protectConfigSecrets(data);
+  configFile.writeAsStringSync('${encoder.convert(out)}\n', flush: true);
   if (!Platform.isWindows) {
     try {
       Process.runSync('chmod', ['600', configFile.path]);
