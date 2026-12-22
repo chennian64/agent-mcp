@@ -34,10 +34,18 @@ New-Item -ItemType Directory -Force -Path (Join-Path $root "bin") | Out-Null
 & $dart compile exe (Join-Path $root "packages\agent_mcp_core\bin\agent_mcp.dart") -o (Join-Path $root "bin\agent-mcp.exe")
 if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
+$runningApp = Get-Process -Name "agent_mcp_app" -ErrorAction SilentlyContinue
 $dist = Join-Path $root "dist\windows"
+if ($runningApp) {
+    $livePath = ($runningApp | Select-Object -First 1).Path
+    if ($livePath) {
+        $dist = Split-Path -Parent $livePath
+    } elseif (Test-Path (Join-Path $env:LOCALAPPDATA "Programs\agent-mcp\agent_mcp_app.exe")) {
+        $dist = Join-Path $env:LOCALAPPDATA "Programs\agent-mcp"
+    }
+}
 New-Item -ItemType Directory -Force -Path $dist | Out-Null
 
-$runningApp = Get-Process -Name "agent_mcp_app" -ErrorAction SilentlyContinue
 if ($runningApp) {
     Write-Host "[4/4] Live agent_mcp_app detected (PID=$($runningApp.Id -join ','))..." -ForegroundColor Cyan
     $dstWeb = Join-Path $dist "web_dashboard"

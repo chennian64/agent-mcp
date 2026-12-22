@@ -12,6 +12,12 @@ $srcWeb = Join-Path $root "apps\agent_mcp_app\build\web"
 $srcCli = Join-Path $root "bin\agent-mcp.exe"
 $srcIco = Join-Path $root "apps\agent_mcp_app\assets\app_icon.ico"
 $dist = Join-Path $root "dist\windows"
+$liveProc = Get-Process -Name "agent_mcp_app" -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($liveProc -and $liveProc.Path) {
+    $dist = Split-Path -Parent $liveProc.Path
+} elseif (Test-Path (Join-Path $env:LOCALAPPDATA "Programs\agent-mcp\agent_mcp_app.exe")) {
+    $dist = Join-Path $env:LOCALAPPDATA "Programs\agent-mcp"
+}
 $logDir = Join-Path $root "logs"
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $logFile = Join-Path $logDir "hot_reload.log"
