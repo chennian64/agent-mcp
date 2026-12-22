@@ -3098,6 +3098,7 @@ class _PrismWindowCaptionButtonState extends State<PrismWindowCaptionButton> {
               context,
               const Duration(milliseconds: 110),
             ),
+            constraints: const BoxConstraints(minHeight: 32),
             width: 42,
             height: 32,
             color: bg,

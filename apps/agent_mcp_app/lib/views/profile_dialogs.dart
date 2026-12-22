@@ -1807,14 +1807,33 @@ class _DialogHealthCard extends StatelessWidget {
                     ),
                   ),
                   const SizedBox(width: 6),
-                  PrismPill(
-                    text:
-                        '${probes[i]['ok'] == true ? "✓ " : "✕ "}${probes[i]['status_text'] ?? ""}',
-                    mono: false,
-                    fg: probes[i]['ok'] == true
-                        ? c.sage
-                        : (ok ? c.muted : c.danger),
-                    bg: c.paper2,
+                  Builder(
+                    builder: (_) {
+                      final probeOk = probes[i]['ok'] == true;
+                      final statusCode = probes[i]['status_code'];
+                      final rawLat = probes[i]['latency_ms'];
+                      final latMs = rawLat is num ? rawLat.round() : null;
+                      final isSlow = probeOk && latMs != null && latMs > 800;
+                      final statusText = (probes[i]['status_text'] ?? '').toString();
+                      final displayText = probeOk && statusCode == 200 && latMs != null
+                          ? (statusText.startsWith('↪')
+                              ? '$statusText · $latMs ms'
+                              : 'HTTP 200 · $latMs ms')
+                          : statusText;
+                      final fgColor = probeOk
+                          ? (isSlow
+                              ? (c.isDark
+                                  ? const Color(0xFFF59E0B)
+                                  : const Color(0xFFD97706))
+                              : c.sage)
+                          : (ok ? c.muted : c.danger);
+                      return PrismPill(
+                        text: '${probeOk ? "✓ " : "✕ "}$displayText',
+                        mono: probeOk && latMs != null,
+                        fg: fgColor,
+                        bg: c.paper2,
+                      );
+                    },
                   ),
                 ],
               ),

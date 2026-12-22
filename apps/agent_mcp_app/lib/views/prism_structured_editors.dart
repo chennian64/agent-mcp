@@ -847,7 +847,6 @@ class _ClientOnboardingDialogState extends State<ClientOnboardingDialog> {
                   PrismButton(
                     label: '关闭',
                     compact: true,
-                    variant: PrismBtnVariant.ghost,
                     onPressed: () => Navigator.of(context).pop(),
                   ),
                 ],

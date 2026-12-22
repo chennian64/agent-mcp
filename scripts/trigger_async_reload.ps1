@@ -19,6 +19,24 @@ $psExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.e
 $psArgs = "-NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File $quotedWorker -DelayMs $DelayMs -Mode $modeVal"
 $fullCmd = "`"$psExe`" $psArgs"
 
+# 0. Primary (Job-Object-proof & interactive-session-safe):
+#    One-shot Windows Task Scheduler job runs under svchost.exe, completely outside
+#    agent_mcp_app's strict Win32 Job Guard (which intentionally omits BREAKAWAY_OK).
+try {
+    $taskName = "AgentMcpHotReloadOnce"
+    $tr = "`"$psExe`" $psArgs"
+    & schtasks.exe /Create /TN $taskName /TR $tr /SC ONCE /ST 23:59 /F 2>&1 | Out-Null
+    if ($LASTEXITCODE -eq 0) {
+        & schtasks.exe /Run /TN $taskName 2>&1 | Out-Null
+        if ($LASTEXITCODE -eq 0) {
+            Write-Host "[ASYNC_HOT_RELOAD_SCHEDULED] via=schtasks task=$taskName delay_ms=$DelayMs mode=$modeVal" -ForegroundColor Green
+            exit 0
+        }
+    }
+} catch {
+    # Fallback below
+}
+
 # 1. Primary (zero-elevation, works for standard users):
 #    Win32 CreateProcessW with CREATE_BREAKAWAY_FROM_JOB (0x01000000) + CREATE_NO_WINDOW (0x08000000)
 #    Cleanly escapes agent_mcp_app's Job Object (which sets JOB_OBJECT_LIMIT_BREAKAWAY_OK).

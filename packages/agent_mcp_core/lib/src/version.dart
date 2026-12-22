@@ -3,7 +3,7 @@ import 'dart:typed_data';
 
 import 'package:crypto/crypto.dart';
 
-const String agentMcpVersion = '3.5.12';
+const String agentMcpVersion = '3.5.14';
 
 const String appIconSvg =
     '<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">'
@@ -99,6 +99,11 @@ List<Map<String, dynamic>> buildMcpServerIcons({
       },
       {
         'src': '$cleanBase/icon.svg',
+        'mimeType': 'image/svg+xml',
+        'sizes': const ['64x64', 'any'],
+      },
+      {
+        'src': appIconDataUri,
         'mimeType': 'image/svg+xml',
         'sizes': const ['64x64', 'any'],
       },

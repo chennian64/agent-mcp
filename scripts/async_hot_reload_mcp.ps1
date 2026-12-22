@@ -85,4 +85,5 @@ if (Test-Path (Join-Path $srcWeb "index.html")) {
 $launchArg = if ($wantShow) { "--show" } else { "--silent" }
 Write-ReloadLog "[4/4] Relaunching $targetExe $launchArg..."
 $proc = Start-Process -FilePath $targetExe -ArgumentList $launchArg -WorkingDirectory $dist -PassThru
+& schtasks.exe /Delete /TN "AgentMcpHotReloadOnce" /F 2>&1 | Out-Null
 Write-ReloadLog "=== Hot-Reload Completed Successfully (new_pid=$($proc.Id)) ==="

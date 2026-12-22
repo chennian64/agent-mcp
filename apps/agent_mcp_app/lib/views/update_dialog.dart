@@ -182,13 +182,10 @@ class _UpdateChannelsDialogState extends State<_UpdateChannelsDialog> {
                     ),
                   ),
                   const SizedBox(width: 8),
-                  PrismWindowCaptionButton(
-                    tooltip: '关闭',
-                    glyph: PrismCaptionGlyph.close,
-                    isClose: true,
-                    enabled: _openingId == null,
-                    palette: c,
-                    onTap: _openingId != null
+                  PrismButton(
+                    label: '关闭',
+                    compact: true,
+                    onPressed: _openingId != null
                         ? null
                         : () => Navigator.of(context).pop(),
                   ),
@@ -625,13 +622,10 @@ class _UpdateAvailableDialogState extends State<UpdateAvailableDialog> {
                     ),
                   ),
                   const SizedBox(width: 8),
-                  PrismWindowCaptionButton(
-                    tooltip: '关闭',
-                    glyph: PrismCaptionGlyph.close,
-                    isClose: true,
-                    enabled: !_downloading,
-                    palette: c,
-                    onTap: _downloading
+                  PrismButton(
+                    label: '关闭',
+                    compact: true,
+                    onPressed: _downloading
                         ? null
                         : () =>
                             Navigator.of(context).pop(UpdateDialogOutcome.later),
